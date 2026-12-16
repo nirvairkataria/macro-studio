@@ -10,8 +10,13 @@ simple step list, real control flow, and a shape-masked, multi-scale image-match
 2. Double-click it. If Windows shows *"Windows protected your PC"*, click *More info → Run anyway*.
 
 It installs Python 3.12 if you don't have it (for your account only, no admin needed). It also downloads Macro
-Studio, installs its packages and adds **Macro Studio** to the Start menu and desktop. It asks once whether to
-add text recognition (OCR) for *Search for text* steps.
+Studio, installs its packages and adds **Macro Studio** to the Start menu and desktop. It also installs
+**Tesseract OCR**, the text recognition that *Search for text* and *If text* steps use. It installs it with winget,
+or with the official installer from [UB-Mannheim/tesseract](https://github.com/UB-Mannheim/tesseract/releases)
+if winget isn't available. Tesseract installs into Program Files, so Windows asks for permission once; click *Yes*.
+If you click *No*, or the install fails, Macro Studio still installs normally and only the text steps are missing.
+Updates won't try again after that. Add OCR at any time with **Settings → OCR → Install / repair OCR**; that tab also
+shows whether OCR is ready. To skip OCR completely, run the setup with `-Ocr no`.
 
 **Updating:** use *Help → Check for updates…*. The app also checks once a day by itself and shows an *Update
 available* button in the status bar. Click it, read the list of changes, and choose *Update now*. The app closes,
@@ -57,9 +62,10 @@ A copy set up this way updates with `git pull`.
 game. If clicks or keys don't register, right-click the *Macro Studio* shortcut, choose *Properties → Advanced*,
 tick *Run as administrator*, and start it again. For a manual setup, start your terminal as Administrator instead.
 
-**Optional OCR** (the *Search for text* and *If text found* steps): install Tesseract from
-https://github.com/UB-Mannheim/tesseract/wiki and then run `pip install pytesseract`. Alternatively, run
-`pip install easyocr`, which is a large download.
+**OCR** (the *Search for text* and *If text found* steps): `pytesseract` is in `requirements.txt`, but the Tesseract
+program has to be installed separately. Run `winget install -e --id UB-Mannheim.TesseractOCR`, or use the
+installer from https://github.com/UB-Mannheim/tesseract/wiki. *Settings → OCR* shows whether it was found.
+Alternatively, run `pip install easyocr`, which is a large download.
 
 ## Using it
 

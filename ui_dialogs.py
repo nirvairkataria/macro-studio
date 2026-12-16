@@ -1618,7 +1618,23 @@ class SettingsDialog(QDialog):
         tr.addWidget(br)
         of.addRow("OCR engine", self.ocr)
         of.addRow("tesseract.exe", tr)
+        self.ocr_status = QLabel()
+        self.ocr_status.setWordWrap(True)
+        self.ocr_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        of.addRow("Status", self.ocr_status)
+        inst = QPushButton("Install / repair OCR")
+        inst.setToolTip("Installs Tesseract OCR (used by 'Search for text' and 'If text' steps).\n"
+                        "Opens a setup window; Windows may ask for permission.")
+        inst.clicked.connect(self._install_ocr)
+        again = QPushButton("Check again")
+        again.clicked.connect(self._ocr_refresh)
+        ir = QHBoxLayout()
+        ir.addWidget(inst)
+        ir.addWidget(again)
+        ir.addStretch(1)
+        of.addRow("", ir)
         tabs.addTab(oc, "OCR")
+        self._ocr_refresh()
 
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.RestoreDefaults)
         bb.accepted.connect(self._save)
@@ -1630,6 +1646,33 @@ class SettingsDialog(QDialog):
         p, _ = QFileDialog.getOpenFileName(self, "Locate tesseract", "", "Programs (*.exe);;All files (*)")
         if p:
             self.tess.setText(p)
+            self._ocr_refresh()
+
+    def _ocr_refresh(self):
+        ok, msg = vision.tesseract_status(self.tess.text().strip())
+        color = "#5fd38d" if ok else "#f0a35e"
+        self.ocr_status.setText(f"<span style='color:{color}'>{'Ready' if ok else 'Not ready'}</span> - {msg}")
+
+    def _install_ocr(self):
+        import updater
+        try:
+            updater.start_ocr_install()
+        except updater.UpdateError as e:
+            if str(e) != "unmanaged":
+                QMessageBox.warning(self, "Install OCR", str(e))
+                return
+            QMessageBox.information(
+                self, "Install OCR",
+                "This copy of Macro Studio wasn't set up by the installer, so install OCR by hand:\n\n"
+                "1. In a terminal:  pip install pytesseract\n"
+                "2. Install Tesseract:  winget install -e --id UB-Mannheim.TesseractOCR\n"
+                "   (or the installer from github.com/UB-Mannheim/tesseract/releases)\n\n"
+                "Then press 'Check again'.")
+            return
+        QMessageBox.information(
+            self, "Install OCR",
+            "A setup window opened. Click Yes if Windows asks for permission.\n\n"
+            "When it says it's done, press 'Check again'.")
 
     def _defaults(self):
         from settings import DEFAULTS

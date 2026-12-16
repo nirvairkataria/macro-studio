@@ -98,6 +98,22 @@ def start_update(info: UpdateInfo) -> None:
                      cwd=os.path.dirname(bat), creationflags=flags, close_fds=True)
 
 
+def start_ocr_install(app_dir: str = APP_DIR) -> None:
+    """Open a console that installs / repairs text recognition (pytesseract + Tesseract OCR).
+    Only for a copy installed by the installer; the app can keep running."""
+    inst = installed(app_dir)
+    if inst is None or sys.platform != "win32":
+        raise UpdateError("unmanaged")
+    info = UpdateInfo(managed=True, current=inst.get("sha", ""),
+                      root=inst.get("root", os.path.dirname(app_dir)), is_git=False)
+    bat = updater_script(info)
+    if not bat:
+        raise UpdateError("The installer script is missing - run MacroStudio-Setup.bat again.")
+    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10)
+    subprocess.Popen(["cmd", "/c", bat, "-OcrOnly", "-Ocr", "yes"],
+                     cwd=os.path.dirname(bat), creationflags=flags, close_fds=True)
+
+
 def default_macro_dir() -> str:
     """Documents\\Macro Studio - where the installer puts (and updates never touch) your macros."""
     docs = os.path.join(os.path.expanduser("~"), "Documents")

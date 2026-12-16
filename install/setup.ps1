@@ -7,6 +7,7 @@
     * downloads the latest Macro Studio from GitHub
     * swaps the program files in safely (the previous version is kept and restored if anything fails)
     * installs / updates the Python packages only when requirements.txt changed
+    * installs Tesseract OCR for "Search for text" steps (winget, or the official installer from GitHub)
     * creates "Macro Studio" and "Update Macro Studio" shortcuts (Start menu + desktop)
 
   Your macros are NOT in the program folder, so updates never touch them:
@@ -32,7 +33,11 @@ param(
     [string]$ZipFile = "",          # install from a local zip instead of downloading (testing / offline)
     [switch]$NoShortcuts,
     [switch]$SkipPip,               # testing: don't install packages
-    [ValidateSet("ask", "yes", "no")][string]$Ocr = "ask"
+    # Text recognition (Tesseract OCR) for "Search for text" steps:
+    #   auto = install it unless it was turned down before (default), yes = install / repair now,
+    #   no = don't install it (remembered).
+    [ValidateSet("auto", "ask", "yes", "no")][string]$Ocr = "auto",
+    [switch]$OcrOnly                # only install / repair OCR, don't touch the program files
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,6 +80,91 @@ New-Item -ItemType Directory -Force -Path $Root, $MacroDir | Out-Null
 $options = @{}
 if (Test-Path $OptionsFile) {
     try { (Get-Content $OptionsFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $options[$_.Name] = $_.Value } } catch { }
+}
+
+# --------------------------------------------------------------------------- OCR (Tesseract)
+$TesseractFallbackUrl = "https://github.com/UB-Mannheim/tesseract/releases/download/v5.4.0.20240606/tesseract-ocr-w64-setup-5.4.0.20240606.exe"
+function Find-Tesseract {
+    $c = @()
+    if ($env:ProgramFiles) { $c += Join-Path $env:ProgramFiles "Tesseract-OCR\tesseract.exe" }
+    if (${env:ProgramFiles(x86)}) { $c += Join-Path ${env:ProgramFiles(x86)} "Tesseract-OCR\tesseract.exe" }
+    if ($env:LOCALAPPDATA) { $c += Join-Path $env:LOCALAPPDATA "Programs\Tesseract-OCR\tesseract.exe" }
+    foreach ($p in $c) { if (Test-Path $p) { return $p } }
+    $cmd = Get-Command tesseract -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+function Get-TesseractInstallerUrl {
+    # newest official Windows build from the UB-Mannheim releases (the build Tesseract's docs point to)
+    try {
+        $rel = Invoke-RestMethod -UseBasicParsing -Headers @{ "User-Agent" = "MacroStudio-setup" } `
+               "https://api.github.com/repos/UB-Mannheim/tesseract/releases/latest"
+        $a = @($rel.assets | Where-Object { $_.name -match 'w64.*setup.*\.exe$' }) | Select-Object -First 1
+        if ($a) { return $a.browser_download_url }
+    } catch { }
+    return $TesseractFallbackUrl
+}
+function Install-Tesseract {
+    # Returns the path of tesseract.exe, or $null. Never throws: OCR is optional.
+    $t = Find-Tesseract
+    if ($t) { Say "Tesseract OCR found: $t"; return $t }
+    if (-not $OnWindows) { Say "Tesseract OCR not found - install it with your package manager (e.g. apt install tesseract-ocr)." Yellow; return $null }
+    try {
+        if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Say "Installing Tesseract OCR with winget (Windows may ask for permission)..."
+            & winget install -e --id UB-Mannheim.TesseractOCR --silent --accept-package-agreements --accept-source-agreements | Out-Host
+            $t = Find-Tesseract
+            if ($t) { return $t }
+            Say "winget did not finish the job - trying the official installer instead." Yellow
+        }
+        $url = Get-TesseractInstallerUrl
+        $exe = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetFileName(([uri]$url).AbsolutePath))
+        Say "Downloading $url"
+        Invoke-WebRequest -UseBasicParsing -Headers @{ "User-Agent" = "MacroStudio-setup" } $url -OutFile $exe
+        Say "Installing Tesseract OCR - click Yes if Windows asks for permission..."
+        $p = Start-Process -FilePath $exe -ArgumentList "/S" -Verb RunAs -Wait -PassThru
+        Remove-Item $exe -Force -ErrorAction SilentlyContinue
+        $t = Find-Tesseract
+        if ($t) { return $t }
+        Say "The Tesseract installer finished (exit code $($p.ExitCode)) but tesseract.exe was not found." Yellow
+    } catch {
+        Say "Tesseract OCR was not installed: $($_.Exception.Message)" Yellow
+    }
+    return $null
+}
+function Ensure-Ocr([bool]$force) {
+    # pytesseract (python side) + tesseract.exe. Remembers a failure / refusal so updates don't nag.
+    if (Test-Path $VenvPy) {
+        & $VenvPy -c "import importlib.util as u, sys; sys.exit(0 if u.find_spec('pytesseract') else 1)"
+        if ($LASTEXITCODE -ne 0) {
+            & $VenvPy -m pip install pytesseract --disable-pip-version-check -q | Out-Host
+        }
+    }
+    if (-not $force -and $options.ContainsKey("tesseract_skip") -and $options["tesseract_skip"] -and -not (Find-Tesseract)) {
+        Say "Text recognition is not installed (skipped after an earlier attempt). Add it any time: Settings > OCR > Install OCR."
+        return $null
+    }
+    $t = Install-Tesseract
+    if ($t) {
+        $options["tesseract_skip"] = $false
+        Say "Text recognition (OCR) is ready." Green
+    } else {
+        $options["tesseract_skip"] = $true
+        Say "Macro Studio works without it; only 'Search for text' / 'If text' steps need it." Yellow
+        Say "To add it later: Settings > OCR > Install OCR (or run 'Update Macro Studio' with -Ocr yes)." Yellow
+    }
+    return $t
+}
+function Save-Options { $options | ConvertTo-Json | Set-Content -Encoding UTF8 $OptionsFile }
+
+if ($OcrOnly) {
+    Step "Text recognition (OCR)"
+    if (-not (Test-Path $VenvPy)) { Say "Macro Studio is not installed here ($Root) - run the full setup first." Red; Done-Exit 1 }
+    $options["ocr_off"] = $false
+    $t = Ensure-Ocr $true
+    Save-Options
+    if ($t) { Say "Done. Restart Macro Studio (or press Test in a text step) to use it." Green; Done-Exit 0 }
+    Done-Exit 1
 }
 
 # --------------------------------------------------------------------------- wait for the app to close
@@ -256,15 +346,7 @@ if (-not $SkipPip) {
     }
     $req = Join-Path $App "requirements.txt"
     $reqHash = (Get-FileHash $req -Algorithm SHA256).Hash
-    $wantOcr = $false
-    if ($Ocr -eq "yes") { $wantOcr = $true }
-    elseif ($Ocr -eq "ask" -and $options.ContainsKey("ocr")) { $wantOcr = [bool]$options["ocr"] }
-    elseif ($Ocr -eq "ask" -and -not $Quiet) {
-        $a = Read-Host "Install text recognition (for 'Search for text' steps)? Adds Tesseract OCR. [y/N]"
-        $wantOcr = ($a -match '^(y|yes)$')
-    }
-    $options["ocr"] = $wantOcr
-    $stamp = "$reqHash ocr=$wantOcr"
+    $stamp = "$reqHash"
     $stampFile = Join-Path $Root "packages.stamp"
     $have = if (Test-Path $stampFile) { (Get-Content $stampFile -Raw).Trim() } else { "" }
     if ($have -ne $stamp -or $Force) {
@@ -272,25 +354,28 @@ if (-not $SkipPip) {
         & $VenvPy -m pip install --upgrade pip --disable-pip-version-check -q
         & $VenvPy -m pip install -r $req --disable-pip-version-check -q
         if ($LASTEXITCODE -ne 0) { Restore-Previous "Installing the Python packages failed (see above)." }
-        if ($wantOcr) {
-            & $VenvPy -m pip install pytesseract --disable-pip-version-check -q
-            if ($OnWindows -and -not (Test-Path "C:\Program Files\Tesseract-OCR\tesseract.exe") -and (Get-Command winget -ErrorAction SilentlyContinue)) {
-                Say "Installing Tesseract OCR..."
-                & winget install -e --id UB-Mannheim.TesseractOCR --silent --accept-package-agreements --accept-source-agreements | Out-Host
-            }
-        }
         Set-Content -Path $stampFile -Value $stamp
     } else {
         Say "Packages are up to date."
     }
     # quick self-test: can the app's modules be imported?
     Push-Location $App
+    $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"   # PS 5.1 turns stderr into errors
     & $VenvPy -c "import PySide6, cv2, mss, numpy, pynput, models, dsl, vision, engine" 2>&1 | Out-Host
     $okImport = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = $eap
     Pop-Location
     if (-not $okImport) { Restore-Previous "The new version failed its start-up check." }
+
+    # text recognition: on by default; a problem here never undoes the update
+    Step "Text recognition (OCR)"
+    if ($Ocr -eq "no") { $options["ocr_off"] = $true; Say "Skipped (-Ocr no)." }
+    elseif ($Ocr -eq "yes") { $options["ocr_off"] = $false; Ensure-Ocr $true | Out-Null }
+    elseif ($options.ContainsKey("ocr_off") -and [bool]$options["ocr_off"] -and -not (Find-Tesseract)) {
+        Say "Skipped (turned off with -Ocr no). Add it any time: Settings > OCR > Install OCR."
+    } else { Ensure-Ocr $false | Out-Null }
 }
-$options | ConvertTo-Json | Set-Content -Encoding UTF8 $OptionsFile
+Save-Options
 
 # --------------------------------------------------------------------------- updater + shortcuts
 $UpdateBat = Join-Path $Root "Update Macro Studio.bat"

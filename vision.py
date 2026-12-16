@@ -927,15 +927,51 @@ def auto_find(hay: np.ndarray, origin: tuple[int, int], tpl: np.ndarray, mask, p
 _easyocr_reader = None
 
 
+def find_tesseract_exe(tesseract_cmd: str = "") -> str:
+    """Path of the Tesseract program: the configured one, the usual install folders, or PATH ("" if none)."""
+    import shutil
+    if tesseract_cmd and os.path.exists(tesseract_cmd):
+        return tesseract_cmd
+    cands = []
+    if sys.platform == "win32":
+        for env in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+            if os.environ.get(env):
+                cands.append(os.path.join(os.environ[env], "Tesseract-OCR", "tesseract.exe"))
+        if os.environ.get("LOCALAPPDATA"):
+            cands.append(os.path.join(os.environ["LOCALAPPDATA"], "Programs", "Tesseract-OCR", "tesseract.exe"))
+        cands += [r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+                  r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"]
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return shutil.which("tesseract") or ""
+
+
+def tesseract_status(tesseract_cmd: str = "") -> tuple:
+    """(ready, message) for the Settings dialog."""
+    try:
+        import pytesseract  # noqa: F401
+    except Exception:
+        return False, "pytesseract is not installed"
+    exe = find_tesseract_exe(tesseract_cmd)
+    if not exe:
+        if tesseract_cmd:
+            return False, f"Tesseract not found at {tesseract_cmd}"
+        return False, "Tesseract OCR is not installed"
+    try:
+        import subprocess
+        flags = 0x08000000 if sys.platform == "win32" else 0      # CREATE_NO_WINDOW
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10,
+                             creationflags=flags)
+        ver = (out.stdout or out.stderr).split("\n", 1)[0].strip()
+    except Exception as e:
+        return False, f"Tesseract at {exe} does not run ({e})"
+    return True, f"{ver or 'Tesseract'}  ({exe})"
+
+
 def _tesseract(tesseract_cmd: str = ""):
     import pytesseract
-    cmd = tesseract_cmd or ""
-    if not cmd and sys.platform == "win32":
-        for c in (r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-                  r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"):
-            if os.path.exists(c):
-                cmd = c
-                break
+    cmd = find_tesseract_exe(tesseract_cmd) or tesseract_cmd
     if cmd:
         pytesseract.pytesseract.tesseract_cmd = cmd
     return pytesseract

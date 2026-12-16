@@ -5,7 +5,9 @@ numpy>=1.24
 pynput>=1.7.7
 # DirectInput scan-code keyboard/mouse for games (Windows only; imports as `pydirectinput`)
 pydirectinput-rgx>=2.1; sys_platform == "win32"
+# Text recognition for "Search for text" / "If text found". Also needs the Tesseract program, which
+# the installer adds automatically (manual install: https://github.com/UB-Mannheim/tesseract/wiki).
+pytesseract>=0.3.10
 
-# Optional OCR for "Search for text" / "If text found" (install one):
-#   pytesseract>=0.3.10   + the Tesseract program: https://github.com/UB-Mannheim/tesseract/wiki
-#   easyocr>=1.7          (large download, includes PyTorch)
+# Optional alternative OCR engine (large download, includes PyTorch):
+#   easyocr>=1.7
