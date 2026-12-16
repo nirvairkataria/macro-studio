@@ -1046,6 +1046,8 @@ class MainWindow(QMainWindow):
         hm = mb.addMenu("&Help")
         hm.addAction(self._act("Code View syntax…", self.show_syntax))
         hm.addAction(self._act("Load example macro", self.load_example))
+        self.examples_menu = hm.addMenu("Examples")
+        self.examples_menu.aboutToShow.connect(self._fill_examples)
         hm.addSeparator()
         hm.addAction(self._act("Check for updates…", lambda: self.check_updates(manual=True)))
         hm.addAction(self._act("About", self.about))
@@ -1653,6 +1655,39 @@ class MainWindow(QMainWindow):
             self.log_message("info", f"Opened {path}")
         except Exception as e:
             QMessageBox.critical(self, "Open failed", f"Could not open {path}:\n{e}")
+
+    def _fill_examples(self):
+        m = self.examples_menu
+        m.clear()
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "examples")
+        files = sorted(f for f in os.listdir(folder) if f.lower().endswith(".json")) if os.path.isdir(folder) else []
+        if not files:
+            m.addAction("(no examples)").setEnabled(False)
+        for f in files:
+            m.addAction(os.path.splitext(f)[0]).triggered.connect(
+                lambda _=False, f=f: self.open_example(os.path.join(folder, f)))
+
+    def open_example(self, src: str):
+        """Copy a bundled example (macro + its images folder) into Documents\\Macro Studio\\Examples and open
+        the copy, so your images and settings live with your macros and updates never touch them. An existing
+        copy is opened as it is, never overwritten."""
+        import shutil
+        dst_dir = os.path.join(updater.default_macro_dir(), "Examples")
+        dst = os.path.join(dst_dir, os.path.basename(src))
+        stem = os.path.splitext(os.path.basename(src))[0]
+        try:
+            os.makedirs(dst_dir, exist_ok=True)
+            if not os.path.exists(dst):
+                shutil.copy2(src, dst)
+                a_src = os.path.join(os.path.dirname(src), f"{stem}_assets")
+                a_dst = os.path.join(dst_dir, f"{stem}_assets")
+                if os.path.isdir(a_src) and not os.path.exists(a_dst):
+                    shutil.copytree(a_src, a_dst)
+                self.log_message("info", f"Copied example to {dst}")
+        except OSError as e:
+            QMessageBox.critical(self, "Examples", f"Could not copy the example:\n{e}")
+            return
+        self.open_macro(dst)
 
     def _macro_dir(self) -> str:
         if self.macro.path:

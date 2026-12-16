@@ -88,6 +88,42 @@ or slower, or press *Clear path* to go back to a straight move.
 
 **Waits** show milliseconds plus seconds in the list, for example `5250 ms / 5.25 s`.
 
+### Several game windows (dual-boxing)
+
+A macro can control several windows, even two copies of the same game with the same title.
+
+* **Focus window** (*Insert → Misc*) brings a named window to the front, like clicking its taskbar button. You
+  choose the names yourself, for example `Storm` and `Death`.
+* An image or text search can be limited to one window: *Search region → Window*. Use this whenever both
+  windows show the same thing (HP globes, Pass button, spellbook), or a search could find it in the wrong window.
+* When you press **Play**, Macro Studio asks which real window each name means: press *Pick* and click on that
+  window. Each window is outlined with its name so you can check, and *Swap* switches two of them. Windows
+  are remembered by their Windows ID, which is different for every open window, so identical copies are never
+  confused. Untick *Ask me every time* to skip the question while the same windows stay open.
+* Keep the windows side by side, not overlapping: searches read the screen, so a covered window can't be seen.
+* Code view: `FOCUS WINDOW "Storm"` and `Region: Window "Storm"`.
+
+### Find and replace
+
+**Ctrl+F** opens a find bar under the Code View (from the list view too), **Ctrl+H** adds Replace. Enter or F3
+goes to the next match, Shift+Enter or Shift+F3 to the previous one, Esc closes it. *Replace all* is undone with
+a single Ctrl+Z.
+
+### Examples
+
+*Help → Examples* copies a bundled example into *Documents\Macro Studio\Examples* and opens it. An existing
+copy is opened as it is, so your images and changes are never overwritten.
+
+**Killipede AFK (Storm + Death)** farms Killipedes in Wizard101 with two windows. Out of combat it stands still,
+drinks a potion when an HP globe isn't healthy and watches the spellbook: when it disappears and stays gone for
+3 s, a battle has started. Every planning phase, each wizard first puts every Extract Insect on an attack card
+(Tempest / Scarecrow). Turn 1: with a 3rd enemy, Death casts Mass Feint and Storm casts Stormblade on herself;
+otherwise Deathblade + Stormblade and Mass Feint waits for round 2. Then Storm casts the enchanted Tempest at
+5 pips, otherwise both pass. Instead of fixed waits it waits for Storm's Pass button to come back (or the
+spellbook, when the battle is over). To set it up: put both windows side by side, open each image step and
+*Capture* its card or icon (the file name is kept), then set the steps whose comment starts with **TODO**
+(potion buttons, the two wizard targets, two neutral mouse spots and the waits).
+
 ### Image steps
 
 * **Capture**: choose *Rectangle*, *Circle*, *Diamond* or *Freeform*. The screen freezes, and you drag a shape
@@ -193,6 +229,8 @@ import it.
 | `recorder.py` | Global `pynput` recording and conversion into steps. |
 | `snipper.py` | Multi-monitor capture overlay (shapes, region, eyedropper) and the match highlight. |
 | `hotkeys.py` | Global hotkeys and key-name handling. |
+| `windows.py` | Named game windows: choosing them by clicking, focusing them, their search regions. |
+| `examples/` | Example macros (*Help → Examples*); `killipede_afk.txt` is the Killipede macro in Code View form. |
 | `settings.py` | Settings saved in `%APPDATA%\MacroStudio\settings.json`. |
 | `ui_main.py`, `ui_dialogs.py`, `theme.py` | GUI: main window, step dialogs, dark theme and icons. |
 
