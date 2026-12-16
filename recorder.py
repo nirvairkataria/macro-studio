@@ -98,6 +98,8 @@ class Recorder(QObject):
         btn = getattr(button, "name", "left")
         if btn not in ("left", "right", "middle"):
             return
+        if not self.settings.get("record_clicks", True):
+            return
         if pressed and self._in_ignored_rect(x, y):
             self._ignored_buttons.add(btn)
             return
@@ -107,7 +109,7 @@ class Recorder(QObject):
         self._add("down" if pressed else "up", int(x), int(y), btn)
 
     def _on_scroll(self, x, y, dx, dy, injected=False):
-        if not self.recording or injected or dy == 0:
+        if not self.recording or injected or dy == 0 or not self.settings.get("record_scroll", True):
             return
         self._add("scroll", int(x), int(y), int(dy))
 
@@ -119,6 +121,8 @@ class Recorder(QObject):
             return
         if name in self.ignore_keys:
             self._ignored_down.add(name)
+            return
+        if not self.settings.get("record_keys", True):
             return
         if name in self._down_keys:   # auto-repeat
             return

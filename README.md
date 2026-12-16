@@ -71,7 +71,7 @@ Alternatively, run `pip install easyocr`, which is a large download.
 
 | | |
 |---|---|
-| **Record** (F9) | Minimizes the window and records clicks, double clicks, drags, the wheel and keys (with hold time). Pauses become `Wait` steps. Press F9 again, or click *Stop* on the floating badge. |
+| **Record** (F9) | Minimizes the window and records clicks, double clicks, drags, the wheel and keys (with hold time). Pauses become `Wait` steps. Press F9 again, or click *Stop* on the floating badge. The ▾ arrow next to *Record* chooses what is recorded: mouse clicks, mouse movement, the wheel, the keyboard and pause waits, each on or off, plus presets such as *Clicks only* and *Keys only*. |
 | **Play** (F10) | Plays the macro. Use the ▾ menu to play from the selected line. *Speed* scales all waits; *Repeat* replays the whole macro (0 = forever). |
 | **Pause** (F11) / **Step** (F8) | Pause or resume, or run one line at a time. |
 | **Stop** (F12) | Global emergency stop, even while a game has focus. Held keys and buttons are released. |
@@ -79,7 +79,14 @@ Alternatively, run `pip install easyocr`, which is a large download.
 | List view | Drag rows to reorder them. Double-click to edit. Right-click for Duplicate, Disable, Run from here, Test step, Copy and Paste. Disabling an IF or REPEAT disables the whole block. Deleting an IF removes its ELSE/ENDIF and keeps the steps inside it. |
 | Code view | The same macro as text. Valid edits update the list instantly. Syntax errors are underlined and the list stays unchanged until you fix them. *Help → Code View syntax* lists every command. |
 
-All hotkeys can be changed under **Settings → Hotkeys**, and combos like `ctrl+shift+f12` work.
+All hotkeys can be changed under **Settings → Hotkeys**, and combos like `ctrl+shift+f12` work. The *Playback*
+menu and the button tooltips show the current hotkey for each command.
+
+**Mouse move steps:** *Pick on screen* takes a point when you click. Click and drag instead to record the
+movement itself; it plays back along the same path at the same speed. Change *Playback time* to make it faster
+or slower, or press *Clear path* to go back to a straight move.
+
+**Waits** show milliseconds plus seconds in the list, for example `5250 ms / 5.25 s`.
 
 ### Image steps
 
@@ -130,8 +137,8 @@ All hotkeys can be changed under **Settings → Hotkeys**, and combos like `ctrl
   additionally narrows the scale range to the size it found (±0.10×), which makes playback searches much faster.
 * After a match, `Click found image` clicks its centre, with an optional offset and random radius. The variables
   `$match_x`, `$match_y`, `$match_conf`, `$match_scale` and `$found` are set.
-* **Search for image** is a find-and-click step. It can keep scanning until a timeout, and then continue, stop,
-  or go to a label.
+* **Search for image** is a find-and-click step. It keeps scanning for up to **120 seconds** by default (set in
+  seconds, with *10s*, *30s*, *120s* and *Once* buttons), and then continues, stops, or goes to a label.
 
 ### Text steps (OCR)
 

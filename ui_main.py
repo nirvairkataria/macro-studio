@@ -509,6 +509,39 @@ class CodeEditor(QPlainTextEdit):
 # --------------------------------------------------------------------------- #
 #  Recording badge
 # --------------------------------------------------------------------------- #
+class StickyMenu(QMenu):
+    """A menu that stays open when a checkable item is toggled, so several options can be set in one go."""
+
+    def mouseReleaseEvent(self, e):
+        a = self.actionAt(e.position().toPoint())
+        if a is not None and a.isCheckable() and a.isEnabled():
+            a.trigger()
+            return
+        super().mouseReleaseEvent(e)
+
+    def keyPressEvent(self, e):
+        a = self.activeAction()
+        if a is not None and a.isCheckable() and e.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            a.trigger()
+            return
+        super().keyPressEvent(e)
+
+
+REC_OPTIONS = [("record_clicks", "Mouse clicks and drags"), ("record_mouse_moves", "Mouse movement"),
+               ("record_scroll", "Mouse wheel"), ("record_keys", "Keyboard"),
+               ("record_waits", "Wait steps for pauses between actions")]
+REC_PRESETS = [("Everything (clicks, movement, wheel, keys)",
+                dict(record_clicks=True, record_mouse_moves=True, record_scroll=True, record_keys=True)),
+               ("Clicks and keys, no movement (default)",
+                dict(record_clicks=True, record_mouse_moves=False, record_scroll=True, record_keys=True)),
+               ("Mouse only (clicks, movement, wheel)",
+                dict(record_clicks=True, record_mouse_moves=True, record_scroll=True, record_keys=False)),
+               ("Clicks only", dict(record_clicks=True, record_mouse_moves=False, record_scroll=False,
+                                    record_keys=False)),
+               ("Keys only", dict(record_clicks=False, record_mouse_moves=False, record_scroll=False,
+                                  record_keys=True))]
+
+
 class RecordingBadge(QWidget):
     stop_clicked = Signal()
 
@@ -592,6 +625,7 @@ class MainWindow(QMainWindow):
         self._build_actions()
         self._build_menu()
         ribbon = self._build_ribbon()
+        self._refresh_hotkey_labels()
 
         # workspace tabs
         self.tabs = QTabWidget()
@@ -680,6 +714,60 @@ class MainWindow(QMainWindow):
                   self.a_toggle, self.a_up, self.a_down):
             a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
             self.table.addAction(a)
+        self._build_rec_menu()
+
+    def _build_rec_menu(self):
+        m = StickyMenu("Record options", self)
+        m.setToolTipsVisible(True)
+        def heading(text):
+            h = m.addAction(text)
+            h.setEnabled(False)
+            f = h.font()
+            f.setBold(True)
+            h.setFont(f)
+        heading("What to record")
+        self.rec_actions = {}
+        for key, text in REC_OPTIONS:
+            if key == "record_waits":
+                m.addSeparator()
+            a = m.addAction(text)
+            a.setCheckable(True)
+            a.toggled.connect(lambda on, k=key: self._set_rec_option(k, on))
+            self.rec_actions[key] = a
+        self.rec_actions["record_mouse_moves"].setToolTip("Adds a Move step every few milliseconds while the "
+                                                          "mouse moves (interval: Settings > Recording)")
+        m.addSeparator()
+        heading("Presets")
+        for text, vals in REC_PRESETS:
+            m.addAction(text).triggered.connect(lambda _=False, v=vals: self._apply_rec_preset(v))
+        m.addSeparator()
+        m.addAction("Recording settings…").triggered.connect(lambda: self.open_settings(tab="Recording"))
+        m.aboutToShow.connect(self._sync_rec_menu)
+        self.rec_menu = m
+        self._sync_rec_menu()
+
+    def _sync_rec_menu(self):
+        for key, a in self.rec_actions.items():
+            a.blockSignals(True)
+            a.setChecked(bool(self.settings.get(key, key != "record_mouse_moves")))
+            a.blockSignals(False)
+
+    def _set_rec_option(self, key, on):
+        self.settings[key] = bool(on)
+        self.settings.save()
+
+    def _apply_rec_preset(self, vals: dict):
+        for k, v in vals.items():
+            self.settings[k] = v
+        self.settings.save()
+        self._sync_rec_menu()
+        self.log_message("info", "Recording: " + self._rec_summary())
+
+    def _rec_summary(self) -> str:
+        names = {"record_clicks": "clicks", "record_mouse_moves": "movement", "record_scroll": "wheel",
+                 "record_keys": "keys", "record_waits": "waits"}
+        on = [n for k, n in names.items() if self.settings.get(k, k != "record_mouse_moves")]
+        return ", ".join(on) if on else "nothing"
 
     def _build_menu(self):
         mb = self.menuBar()
@@ -706,13 +794,21 @@ class MainWindow(QMainWindow):
             sub = im.addMenu(tool_icon(icon, 18), label)
             self._fill_insert_menu(sub, items)
         pm = mb.addMenu("&Playback")
-        pm.addAction(self._act("Play", lambda: self.play(), icon="play"))
+        # the global hotkeys work everywhere, so they are only *shown* here (text after a tab), not registered as
+        # Qt shortcuts, which would fire twice
+        self._hk_actions = []
+
+        def hk(action, key):
+            self._hk_actions.append((action, action.text(), key))
+            return action
+        pm.addAction(hk(self._act("Play", lambda: self.play(), icon="play"), "play"))
         pm.addAction(self._act("Play from selected line", lambda: self.play(self._cur_row(0))))
-        pm.addAction(self._act("Step single line", self.step_line, icon="step"))
-        pm.addAction(self._act("Pause / resume", self.toggle_pause, icon="pause"))
-        pm.addAction(self._act("Stop", self.stop_all, icon="stop"))
+        pm.addAction(hk(self._act("Step single line", self.step_line, icon="step"), "step"))
+        pm.addAction(hk(self._act("Pause / resume", self.toggle_pause, icon="pause"), "pause"))
+        pm.addAction(hk(self._act("Stop", self.stop_all, icon="stop"), "stop"))
         pm.addSeparator()
-        pm.addAction(self._act("Record", self.toggle_record, icon="record"))
+        pm.addAction(hk(self._act("Record", self.toggle_record, icon="record"), "record"))
+        pm.addMenu(self.rec_menu)
         hm = mb.addMenu("&Help")
         hm.addAction(self._act("Code View syntax…", self.show_syntax))
         hm.addAction(self._act("Load example macro", self.load_example))
@@ -790,11 +886,14 @@ class MainWindow(QMainWindow):
         play_menu = QMenu(self)
         play_menu.addAction(self._act("Play from start", lambda: self.play(0)))
         play_menu.addAction(self._act("Play from selected line", lambda: self.play(self._cur_row(0))))
-        play_menu.addAction(self._act("Step single line", self.step_line))
+        a = self._act("Step single line", self.step_line)
+        self._hk_actions.append((a, a.text(), "step"))
+        play_menu.addAction(a)
         self.b_play = self._big_button("Play", "play", lambda: self.play(), play_menu, QToolButton.MenuButtonPopup,
                                        "Play the macro (or resume when paused)")
-        self.b_record = self._big_button("Record", "record", self.toggle_record,
-                                         tip="Record mouse and keyboard actions")
+        self.b_record = self._big_button("Record", "record", self.toggle_record, self.rec_menu,
+                                         QToolButton.MenuButtonPopup,
+                                         "Record mouse and keyboard actions (the arrow chooses what is recorded)")
         self.b_pause = self._big_button("Pause", "pause", self.toggle_pause, tip="Pause / resume playback")
         self.b_step = self._big_button("Step", "step", self.step_line, tip="Execute one line, then pause")
         self.b_stop = self._big_button("Stop", "stop", self.stop_all, tip="Stop playback / recording")
@@ -912,6 +1011,24 @@ class MainWindow(QMainWindow):
         sb.addPermanentWidget(self.st_update)
         sb.addPermanentWidget(self.st_hot)
         self.st_hot.setText(self._hotkey_summary())
+
+    def _refresh_hotkey_labels(self):
+        hkeys = self.settings["hotkeys"]
+
+        def show(combo):
+            return "+".join(p.capitalize() if len(p) > 1 else p.upper() for p in combo.split("+"))
+        for a, text, key in getattr(self, "_hk_actions", []):
+            combo = hkeys.get(key, "")
+            a.setText(f"{text}\t{show(combo)}" if combo else text)
+        tips = {"b_play": ("Play the macro (or resume when paused)", "play"),
+                "b_record": ("Record mouse and keyboard actions (the arrow chooses what is recorded)", "record"),
+                "b_pause": ("Pause / resume playback", "pause"), "b_step": ("Execute one line, then pause", "step"),
+                "b_stop": ("Stop playback / recording", "stop")}
+        for attr, (tip, key) in tips.items():
+            b = getattr(self, attr, None)
+            if b is not None:
+                combo = hkeys.get(key, "")
+                b.setToolTip(f"{tip}  [{show(combo)}]" if combo else tip)
 
     def _hotkey_summary(self):
         hk = self.settings["hotkeys"]
@@ -1616,6 +1733,11 @@ class MainWindow(QMainWindow):
 
     def start_record(self):
         from hotkeys import combo_keys
+        if not any(self.settings.get(k, k != "record_mouse_moves") for k in
+                   ("record_clicks", "record_mouse_moves", "record_scroll", "record_keys")):
+            QMessageBox.information(self, "Record", "Nothing is selected to record. Use the arrow next to "
+                                    "Record and tick clicks, movement, wheel or keyboard.")
+            return
         ignore = set()
         for a, combo in self.settings["hotkeys"].items():
             c = parse_combo(combo)
@@ -1632,7 +1754,7 @@ class MainWindow(QMainWindow):
         if self.settings.get("minimize_on_record", True):
             self.showMinimized()
         self.badge.show()
-        self.log_message("info", "● Recording started")
+        self.log_message("info", f"● Recording started ({self._rec_summary()})")
         QTimer.singleShot(350, self._begin_record)
 
     def _begin_record(self):
@@ -1671,13 +1793,14 @@ class MainWindow(QMainWindow):
         elif action == "step":
             self.step_line()
 
-    def open_settings(self):
+    def open_settings(self, *_, tab=None):
         self.hotkeys.suspended = True
         try:
-            dlg = SettingsDialog(self.settings, self)
+            dlg = SettingsDialog(self.settings, self, tab=tab)
             if dlg.exec():
                 self.hotkeys.set_bindings(self.settings["hotkeys"])
                 self.st_hot.setText(self._hotkey_summary())
+                self._refresh_hotkey_labels()
                 self.log_message("info", "Settings saved. Hotkeys: " + self._hotkey_summary())
         finally:
             self.hotkeys.suspended = False

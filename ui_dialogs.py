@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QColo
 
 import vision
 from hotkeys import COMMON_KEYS, normalize_key
-from models import (COMPARE_OPS, FIND_THEN, IF_TYPES, SHAPE_NAMES, STEP_INFO, Step, T, mask_name_for)
+from models import (COMPARE_OPS, FIND_THEN, IF_TYPES, SHAPE_NAMES, STEP_INFO, Step, T, fmt_ms,
+                    mask_name_for)
 from settings import HOTKEY_LABELS
 from snipper import HighlightOverlay, SnipSession, flash_match, hidden_windows, template_preview
 from theme import shape_icon, step_icon, tool_icon
@@ -178,8 +179,8 @@ class Editor(QWidget):
         return None
 
     # helpers for coordinate picking -----------------------------------------
-    def pick_point(self, callback, mode="point"):
-        sess = SnipSession(mode, self)
+    def pick_point(self, callback, mode="point", allow_path=False):
+        sess = SnipSession(mode, self, allow_path=allow_path)
 
         def done(res):
             if res:
@@ -191,8 +192,9 @@ class Editor(QWidget):
 
 class PointRow(QWidget):
     """x / y spin boxes + pick button + optional 'current position' checkbox."""
-    def __init__(self, editor: Editor, x, y, allow_current=False, on_pick=None):
+    def __init__(self, editor: Editor, x, y, allow_current=False, on_pick=None, allow_path=None):
         super().__init__()
+        self.allow_path = allow_path      # callable -> bool: may a click-and-drag record a movement path?
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
         self.cur = None
@@ -215,7 +217,8 @@ class PointRow(QWidget):
                 self.cur.setChecked(False)
             if self.on_pick:
                 self.on_pick(res)
-        b.clicked.connect(lambda: editor.pick_point(picked))
+        b.clicked.connect(lambda: editor.pick_point(
+            picked, allow_path=bool(self.allow_path and self.allow_path())))
         h.addWidget(self.x)
         h.addWidget(self.y)
         h.addWidget(b)
@@ -250,33 +253,78 @@ class MouseEditor(Editor):
         for b in ("left", "right", "middle"):
             self.button.addItem(b.capitalize(), b)
         self.button.setCurrentIndex(max(0, self.button.findData(p.get("button", "left"))))
-        self.pt = PointRow(self, p.get("x"), p.get("y"), allow_current=True)
+        self.path = [list(q) for q in (p.get("path") or [])]
+        self.pt = PointRow(self, p.get("x"), p.get("y"), allow_current=True, on_pick=self._picked,
+                           allow_path=lambda: self.action.currentData() == "move")
         self.amount = spin(-100, 100, p.get("amount", 3))
-        self.duration = spin(0, 60000, p.get("duration", 0), " ms", 50)
+        self.duration = spin(0, 600_000, p.get("duration", 0), " ms", 50)
+        self.path_info = QLabel()
+        clear = QPushButton("Clear path")
+        clear.setToolTip("Forget the recorded movement and move straight to X / Y instead")
+        clear.clicked.connect(lambda: self._set_path([]))
+        self.path_row = QWidget()
+        pr = QHBoxLayout(self.path_row)
+        pr.setContentsMargins(0, 0, 0, 0)
+        pr.addWidget(self.path_info)
+        pr.addWidget(clear)
+        pr.addStretch(1)
         self.form.addRow("Action", self.action)
         self.form.addRow("Button", self.button)
         self.form.addRow("Position", self.pt.cur)
         self.form.addRow("", self.pt)
+        self.form.addRow("Path", self.path_row)
         self.form.addRow("Wheel clicks", self.amount)
         self.form.addRow("Move duration", self.duration)
-        self.form.addRow("", hint("Coordinates are physical screen pixels across all monitors. "
-                                  "Move duration > 0 glides the cursor (looks human, helps some games)."))
+        self.move_hint = hint("Pick on screen: click for a point, or click and drag to record the movement.")
+        self.form.addRow("", self.move_hint)
+        self.form.addRow("", hint("Coordinates are physical screen pixels across all monitors."))
         self.action.currentIndexChanged.connect(self._upd)
+        self._set_path(self.path, keep_duration=True)
+
+    def _picked(self, res):
+        self._set_path(res.get("path") or [])
+
+    def _set_path(self, path, keep_duration=False):
+        self.path = [list(q) for q in path]
+        if self.path:
+            end = self.path[-1]
+            self.pt.x.setValue(int(end[0]))
+            self.pt.y.setValue(int(end[1]))
+            total = int(end[2])
+            if not keep_duration:
+                self.duration.setValue(total)
+            self.path_info.setText(f"{len(self.path)} points · {fmt_ms(total)}")
+            self.path_info.setToolTip(f"From ({self.path[0][0]}, {self.path[0][1]}) to ({end[0]}, {end[1]})")
         self._upd()
 
     def _upd(self):
         a = self.action.currentData()
+        has_path = bool(self.path) and a == "move"
         self.form.setRowVisible(self.button, a not in ("move", "scroll"))
         self.form.setRowVisible(self.amount, a == "scroll")
         self.form.setRowVisible(self.duration, a == "move")
+        self.form.setRowVisible(self.path_row, has_path)
+        self.form.setRowVisible(self.move_hint, a == "move")
+        self.form.labelForField(self.duration).setText("Playback time" if has_path else "Move duration")
+        self.duration.setToolTip("Total time to replay the recorded path (shorter = faster)" if has_path else
+                                 "Glide to the point over this time (0 = jump)")
         if a == "move" and self.pt.cur.isChecked():
             self.pt.cur.setChecked(False)
         self.pt.cur.setEnabled(a != "move")
+        self.pt._toggle()
+        if has_path:                       # the path decides where the mouse ends up
+            self.pt.x.setEnabled(False)
+            self.pt.y.setEnabled(False)
 
     def params(self):
         x, y = self.pt.value()
-        self.p.update(action=self.action.currentData(), button=self.button.currentData(), x=x, y=y,
+        a = self.action.currentData()
+        self.p.update(action=a, button=self.button.currentData(), x=x, y=y,
                       amount=self.amount.value(), duration=self.duration.value())
+        if a == "move" and self.path:
+            self.p["path"] = self.path
+        else:
+            self.p.pop("path", None)
         return self.p
 
 
@@ -560,8 +608,23 @@ def build_find_actions(ed, p, ctx) -> QGroupBox:
     ed.ox = spin(-5000, 5000, p.get("offset_x", 0), " px")
     ed.oy = spin(-5000, 5000, p.get("offset_y", 0), " px")
     ed.rnd = spin(0, 500, p.get("random", 0), " px")
-    ed.timeout = spin(0, 3_600_000, p.get("timeout", 0), " ms", 500)
+    ed.timeout = dspin(0, 3600, int(p.get("timeout", 0) or 0) / 1000.0, 1, 1, " s")
     ed.timeout.setSpecialValueText("search once")
+    ed.timeout.setToolTip("How long to keep looking for it before giving up (seconds). 0 = look once.")
+    presets = QHBoxLayout()
+    presets.setSpacing(4)
+    for secs in (10, 30, 120):
+        b = QPushButton(f"{secs}s")
+        b.setMinimumWidth(56)
+        b.setToolTip(f"Wait up to {secs} seconds")
+        b.clicked.connect(lambda _=False, v=secs: ed.timeout.setValue(v))
+        presets.addWidget(b)
+    once = QPushButton("Once")
+    once.setMinimumWidth(62)
+    once.setToolTip("Look one time only, don't wait")
+    once.clicked.connect(lambda: ed.timeout.setValue(0))
+    presets.addWidget(once)
+    presets.addStretch(1)
     ed.onfail = QComboBox()
     ed.onfail.addItem("Continue with next step", "continue")
     ed.onfail.addItem("Stop the macro", "stop")
@@ -583,7 +646,7 @@ def build_find_actions(ed, p, ctx) -> QGroupBox:
     al.addWidget(ed.rnd, 2, 1)
     al.addWidget(QLabel("Wait up to"), 3, 0)
     al.addWidget(ed.timeout, 3, 1)
-    al.addWidget(hint("keeps scanning until it appears"), 3, 2, 1, 2)
+    al.addLayout(presets, 3, 2, 1, 2)
     al.addWidget(QLabel("If not found"), 4, 0)
     al.addWidget(ed.onfail, 4, 1)
     al.addWidget(ed.fail_label, 4, 2, 1, 2)
@@ -592,7 +655,8 @@ def build_find_actions(ed, p, ctx) -> QGroupBox:
 
 def find_action_params(ed) -> dict:
     return dict(then=ed.then.currentData(), offset_x=ed.ox.value(), offset_y=ed.oy.value(),
-                random=ed.rnd.value(), timeout=ed.timeout.value(), on_fail=ed.onfail.currentData(),
+                random=ed.rnd.value(), timeout=int(round(ed.timeout.value() * 1000)),
+                on_fail=ed.onfail.currentData(),
                 fail_label=ed.fail_label.currentText().strip())
 
 
@@ -1530,7 +1594,7 @@ class StepDialog(QDialog):
 #  Settings dialog
 # --------------------------------------------------------------------------- #
 class SettingsDialog(QDialog):
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings, parent=None, tab: str | None = None):
         super().__init__(parent)
         self.settings = settings
         self.setWindowTitle("Settings")
@@ -1538,6 +1602,7 @@ class SettingsDialog(QDialog):
         d = settings.data
         v = QVBoxLayout(self)
         tabs = QTabWidget()
+        self.tabs = tabs
         v.addWidget(tabs)
 
         # hotkeys
@@ -1587,16 +1652,25 @@ class SettingsDialog(QDialog):
         # recording
         rc = QWidget()
         rf = QFormLayout(rc)
+        self.rec_clicks = QCheckBox("Record mouse clicks and drags")
+        self.rec_clicks.setChecked(bool(d.get("record_clicks", True)))
         self.rec_moves = QCheckBox("Record mouse movements")
         self.rec_moves.setChecked(bool(d.get("record_mouse_moves")))
+        self.rec_scroll = QCheckBox("Record the mouse wheel")
+        self.rec_scroll.setChecked(bool(d.get("record_scroll", True)))
+        self.rec_keys = QCheckBox("Record the keyboard")
+        self.rec_keys.setChecked(bool(d.get("record_keys", True)))
         self.move_ms = spin(10, 2000, d.get("move_sample_ms", 60), " ms")
         self.rec_waits = QCheckBox("Insert Wait steps for pauses")
         self.rec_waits.setChecked(bool(d.get("record_waits", True)))
         self.min_wait = spin(0, 10000, d.get("min_wait_ms", 30), " ms")
         self.min_rec = QCheckBox("Minimize window while recording")
         self.min_rec.setChecked(bool(d.get("minimize_on_record", True)))
+        rf.addRow("", self.rec_clicks)
         rf.addRow("", self.rec_moves)
         rf.addRow("Movement sample interval", self.move_ms)
+        rf.addRow("", self.rec_scroll)
+        rf.addRow("", self.rec_keys)
         rf.addRow("", self.rec_waits)
         rf.addRow("Ignore pauses shorter than", self.min_wait)
         rf.addRow("", self.min_rec)
@@ -1641,6 +1715,9 @@ class SettingsDialog(QDialog):
         bb.rejected.connect(self.reject)
         bb.button(QDialogButtonBox.RestoreDefaults).clicked.connect(self._defaults)
         v.addWidget(bb)
+        for i in range(tabs.count()):
+            if tab and tabs.tabText(i) == tab:
+                tabs.setCurrentIndex(i)
 
     def _browse(self):
         p, _ = QFileDialog.getOpenFileName(self, "Locate tesseract", "", "Programs (*.exe);;All files (*)")
@@ -1698,6 +1775,8 @@ class SettingsDialog(QDialog):
                  highlight_matches=self.highlight.isChecked(), minimize_on_play=self.min_play.isChecked(),
                  park_mouse=self.park.isChecked(), check_updates=self.upd.isChecked(),
                  record_mouse_moves=self.rec_moves.isChecked(), move_sample_ms=self.move_ms.value(),
+                 record_clicks=self.rec_clicks.isChecked(), record_scroll=self.rec_scroll.isChecked(),
+                 record_keys=self.rec_keys.isChecked(),
                  record_waits=self.rec_waits.isChecked(), min_wait_ms=self.min_wait.value(),
                  minimize_on_record=self.min_rec.isChecked(), ocr_engine=self.ocr.currentData(),
                  tesseract_cmd=self.tess.text().strip())

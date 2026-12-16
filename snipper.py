@@ -176,6 +176,10 @@ class SnipOverlay(QWidget):
         self.dragging = False
         self.poly: list[QPointF] = []     # freeform polygon / lasso points (local logical)
         self.poly_click_mode = False
+        self.path: list[tuple[int, int, int]] = []   # point mode drag: (phys x, phys y, ms since press)
+        self.path_local: list[QPointF] = []
+        self.path_t0 = 0.0
+        self.path_pressing = False
 
     # ---- helpers -----------------------------------------------------------
     @property
@@ -243,6 +247,17 @@ class SnipOverlay(QWidget):
             self._label(p, r.bottomRight() + QPointF(-4, 18), f"{pw} × {ph}", right=True)
         else:
             p.fillPath(full, dim)
+        if len(self.path_local) > 1:
+            for wdt, alpha in ((6, 60), (2, 255)):
+                c = QColor("#39ff88")
+                c.setAlpha(alpha)
+                p.setPen(QPen(c, wdt, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPolyline(QPolygonF(self.path_local))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#39ff88"))
+            p.drawEllipse(self.path_local[0], 4, 4)
+            secs = self.path[-1][2] / 1000.0 if self.path else 0
+            self._label(p, self.path_local[-1] + QPointF(14, -10), f"recording path  {secs:.1f} s")
         # crosshair
         if self.underMouse() or self.rect().contains(self.cur.toPoint()):
             p.setPen(QPen(QColor(255, 255, 255, 70), 1))
@@ -280,6 +295,8 @@ class SnipOverlay(QWidget):
                 extra += "   ·   drag = lasso, click = polygon points, Enter/double-click = close"
         elif self.mode == "region":
             extra = "   ·   drag the area that image searches should scan"
+        elif self.session.allow_path:
+            extra = "   ·   click to pick a point   ·   click and drag to record a mouse movement path"
         else:
             extra = "   ·   click to pick"
         text = f"{names.get(self.mode, self.mode)}{extra}   ·   Esc = cancel"
@@ -341,6 +358,14 @@ class SnipOverlay(QWidget):
         if e.button() != Qt.LeftButton:
             return
         if self.mode == "point":
+            if self.session.allow_path:
+                x, y = self._phys(pos)
+                self.path = [(int(x), int(y), 0)]
+                self.path_local = [pos]
+                self.path_t0 = time.perf_counter()
+                self.path_pressing = True
+                self.start = pos
+                return
             x, y, rgb = self._pixel_at(pos)
             self.done.emit({"mode": "point", "point": (x, y), "color": vision.rgb_to_hex(rgb)})
             return
@@ -359,12 +384,34 @@ class SnipOverlay(QWidget):
 
     def mouseMoveEvent(self, e):
         self.cur = e.position()
+        if self.path_pressing:
+            x, y = self._phys(self.cur)
+            t = int((time.perf_counter() - self.path_t0) * 1000)
+            lx, ly, lt = self.path[-1]
+            if (abs(int(x) - lx) + abs(int(y) - ly) >= 2 and t - lt >= 8) or t - lt >= 100:
+                self.path.append((int(x), int(y), t))
+                self.path_local.append(self.cur)
         if self.mode == "freeform" and self.dragging:
             if not self.poly or (self.poly[-1] - self.cur).manhattanLength() >= 2:
                 self.poly.append(self.cur)
         self.update()
 
     def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.path_pressing:
+            self.path_pressing = False
+            x, y = self._phys(e.position())
+            t = int((time.perf_counter() - self.path_t0) * 1000)
+            if (int(x), int(y)) != self.path[-1][:2]:
+                self.path.append((int(x), int(y), t))
+            x0, y0 = self.path[0][:2]
+            far = max(abs(px - x0) + abs(py - y0) for px, py, _ in self.path)
+            if far > 6 and len(self.path) >= 3:
+                ex, ey = self.path[-1][:2]
+                self.done.emit({"mode": "path", "point": (ex, ey), "path": [list(q) for q in self.path]})
+            else:                                  # it was a click: pick the point where it was pressed
+                px, py, rgb = self._pixel_at(self.start)
+                self.done.emit({"mode": "point", "point": (px, py), "color": vision.rgb_to_hex(rgb)})
+            return
         if e.button() != Qt.LeftButton or not self.dragging:
             return
         self.dragging = False
@@ -403,6 +450,7 @@ class SnipOverlay(QWidget):
             self.session.set_mode(SHAPE_KEYS[k])
 
     def reset(self):
+        self.path, self.path_local, self.path_pressing = [], [], False
         self.start = None
         self.poly = []
         self.poly_click_mode = False
@@ -435,9 +483,10 @@ class SnipSession(QObject):
     """Create with a mode, connect `finished`, call start().  finished(dict|None)."""
     finished = Signal(object)
 
-    def __init__(self, mode="rect", parent=None):
+    def __init__(self, mode="rect", parent=None, allow_path=False):
         super().__init__(parent)
         self.mode = mode
+        self.allow_path = allow_path      # point mode: click-and-drag records a movement path
         self.overlays: list[SnipOverlay] = []
         self.full = None
         self.origin = (0, 0)

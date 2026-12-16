@@ -15,7 +15,10 @@ DEFAULTS = {
         "step": "f8",         # execute a single line
     },
     "key_backend": "directinput",   # directinput (scan codes, games) | pynput (virtual keys)
+    "record_clicks": True,          # what Record captures (Record button dropdown / Settings > Recording)
     "record_mouse_moves": False,
+    "record_scroll": True,
+    "record_keys": True,
     "move_sample_ms": 60,
     "record_waits": True,
     "min_wait_ms": 30,
@@ -27,9 +30,9 @@ DEFAULTS = {
     "ocr_engine": "auto",           # auto | tesseract | easyocr
     "tesseract_cmd": "",
     "highlight_matches": True,      # flash a box around matches during playback
-    "park_mouse": False,
+    "park_mouse": False,            # move the pointer off the search area while the screenshot is taken
     "check_updates": True,          # look for a new version (once a day) when the app starts
-    "last_update_check": 0,            # move the pointer off the search area while the screenshot is taken
+    "last_update_check": 0,
     "recent_files": [],
 }
 

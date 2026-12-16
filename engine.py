@@ -639,6 +639,20 @@ class PlaybackEngine(QThread):
                     self.backend.click("left", 2)
         return res
 
+    def _move_path(self, path, duration_ms: int):
+        """Replay a recorded mouse path [(x, y, ms), ...] with its original timing (scaled to duration_ms)."""
+        total = max(0, int(path[-1][2]))
+        scale = (duration_ms / total if duration_ms and total else 1.0) / self.speed
+        b = self.backend
+        t0 = time.perf_counter()
+        for x, y, t in path:
+            due = t * scale - (time.perf_counter() - t0) * 1000
+            if due > 0:
+                self.sleep(due, scaled=False)
+            else:
+                self._check()
+            b.move(x, y)
+
     def _do_action(self, i: int, s: Step):
         p = s.params
         t = s.type
@@ -647,7 +661,10 @@ class PlaybackEngine(QThread):
             a = p.get("action", "click")
             btn = p.get("button", "left")
             has_pt = p.get("x") is not None and p.get("y") is not None
-            if has_pt:
+            path = p.get("path") or []
+            if a == "move" and len(path) >= 2:
+                self._move_path(path, int(p.get("duration", 0) or 0))
+            elif has_pt:
                 dur = int(p.get("duration", 0) or 0) if a == "move" else 0
                 b.move(p["x"], p["y"], dur / self.speed if dur else 0,
                        sleeper=lambda ms: self.sleep(ms, scaled=False))

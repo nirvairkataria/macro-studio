@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import re
 
-from models import (COMPARE_OPS, SHAPE_NAMES, Step, T, analyze, default_params)
+from models import (COMPARE_OPS, DEFAULT_FIND_TIMEOUT_MS, SHAPE_NAMES, Step, T, analyze, default_params,
+                    fmt_ms, fmt_secs)
 
 
 class DslError(Exception):
@@ -114,8 +115,9 @@ def find_opts(p: dict) -> list[str]:
         o.append(f"Offset: ({int(p.get('offset_x', 0))}, {int(p.get('offset_y', 0))})")
     if p.get("random"):
         o.append(f"Random: {int(p['random'])}")
-    if int(p.get("timeout", 0) or 0):
-        o.append(f"Timeout: {int(p['timeout'])}")
+    if int(p.get("timeout", 0) or 0) != DEFAULT_FIND_TIMEOUT_MS:
+        t = int(p.get("timeout", 0) or 0)
+        o.append(f"Timeout: {fmt_secs(t).replace(' ', '') if t else 'Once'}")
     of = p.get("on_fail", "continue")
     if of == "goto":
         o.append(f"OnFail: Goto {p.get('fail_label', '')}")
@@ -136,6 +138,12 @@ def step_to_line(s: Step) -> str:
         a = p.get("action", "click")
         btn = str(p.get("button", "left")).upper()
         pt = (" " + fpt(p["x"], p["y"])) if has_point(p) else ""
+        if a == "move" and len(p.get("path") or []) >= 2:
+            pts = " ".join(f"({int(x)}, {int(y)}, {int(t)})" for x, y, t in p["path"])
+            line = f"MOVE PATH {pts}"
+            if int(p.get("duration", 0) or 0) and int(p["duration"]) != int(p["path"][-1][2]):
+                line += f" [Duration: {int(p['duration'])}]"
+            return line
         if a == "move":
             line = "MOVE" + (pt or " (0, 0)")
             if int(p.get("duration", 0) or 0):
@@ -234,8 +242,13 @@ def describe(s: Step) -> tuple[str, str]:
         a = p.get("action", "click")
         btn = str(p.get("button", "left")).capitalize()
         where = fpt(p["x"], p["y"]) if has_point(p) else "at current position"
+        if a == "move" and len(p.get("path") or []) >= 2:
+            path = p["path"]
+            dur = int(p.get("duration", 0) or 0) or int(path[-1][2])
+            return "Mouse move (recorded path)", (f"{fpt(path[0][0], path[0][1])} → {fpt(path[-1][0], path[-1][1])}"
+                                                  f"   {len(path)} points · {fmt_ms(dur)}")
         if a == "move":
-            dur = f"  over {int(p.get('duration', 0))} ms" if int(p.get("duration", 0) or 0) else ""
+            dur = f"  over {fmt_ms(p.get('duration', 0))}" if int(p.get("duration", 0) or 0) else ""
             return "Mouse move", where + dur
         if a == "scroll":
             amt = int(p.get("amount", 3))
@@ -260,9 +273,9 @@ def describe(s: Step) -> tuple[str, str]:
     if t == T.TYPE:
         return "Type text", q(p.get("text", ""))
     if t == T.WAIT:
-        return "Wait", f"{int(p.get('ms', 0))} ms"
+        return "Wait", fmt_ms(p.get("ms", 0))
     if t == T.RANDOM_WAIT:
-        return "Random wait", f"{int(p.get('min', 0))} – {int(p.get('max', 0))} ms"
+        return "Random wait", f"{fmt_ms(p.get('min', 0))}  –  {fmt_ms(p.get('max', 0))}"
     if t == T.LABEL:
         return "Label", str(p.get("name", ""))
     if t == T.GOTO:
@@ -293,7 +306,7 @@ def describe(s: Step) -> tuple[str, str]:
         if p.get("then", "none") != "none":
             extra.append(then_text(p["then"]).lower())
         if int(p.get("timeout", 0) or 0):
-            extra.append(f"wait ≤ {int(p['timeout'])} ms")
+            extra.append(f"wait ≤ {fmt_secs(p['timeout'])}")
         if p.get("on_fail") == "goto":
             extra.append(f"else goto {p.get('fail_label', '')}")
         elif p.get("on_fail") == "stop":
@@ -314,7 +327,7 @@ def describe(s: Step) -> tuple[str, str]:
         if p.get("then", "none") != "none":
             extra.append(then_text(p["then"]).lower())
         if int(p.get("timeout", 0) or 0):
-            extra.append(f"wait ≤ {int(p['timeout'])} ms")
+            extra.append(f"wait ≤ {fmt_secs(p['timeout'])}")
         if p.get("on_fail") == "goto":
             extra.append(f"else goto {p.get('fail_label', '')}")
         elif p.get("on_fail") == "stop":
@@ -537,6 +550,19 @@ def _apply_text_opts(opts: dict, p: dict, extra_ok=()):
             raise DslError(f"Unknown option '{k}'")
 
 
+def _duration_ms(v: str) -> int:
+    """'120s', '1.5 s', '5000ms', '5000' (plain number = milliseconds), 'once' / '0' -> ms."""
+    t = v.strip().lower().replace(" ", "")
+    if t in ("once", "none", "no"):
+        return 0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(ms|s|sec|secs|seconds?|m|min)?", t)
+    if not m:
+        raise DslError(f"Timeout must be a duration like 120s or 5000ms, not '{v.strip()}'")
+    n, unit = float(m.group(1)), m.group(2) or "ms"
+    mult = 1 if unit == "ms" else 60_000 if unit in ("m", "min") else 1000
+    return max(0, int(round(n * mult)))
+
+
 def _apply_find_opts(opts: dict, p: dict):
     for k, v in opts.items():
         lv = v.strip().lower()
@@ -550,7 +576,7 @@ def _apply_find_opts(opts: dict, p: dict):
         elif k == "random":
             p["random"] = max(0, _int(v))
         elif k == "timeout":
-            p["timeout"] = max(0, _int(v))
+            p["timeout"] = _duration_ms(v)
         elif k == "onfail":
             if lv == "continue":
                 p["on_fail"] = "continue"
@@ -633,6 +659,21 @@ def parse_line(body: str) -> Step:
     mwords = main.split()
     rest = main[len(mwords[0]):].strip() if mwords else ""
 
+    if kw == "MOVE" and rest[:4].upper() == "PATH":
+        trip = re.findall(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*\)", rest[4:])
+        leftover = re.sub(r"\(\s*-?\d+\s*,\s*-?\d+\s*,\s*\d+\s*\)", "", rest[4:]).strip()
+        if len(trip) < 2 or leftover:
+            raise DslError("MOVE PATH needs two or more (x, y, ms) points, e.g. MOVE PATH (10, 10, 0) (50, 40, 120)")
+        path = [[int(a), int(b), int(c)] for a, b, c in trip]
+        if any(path[k][2] < path[k - 1][2] for k in range(1, len(path))):
+            raise DslError("MOVE PATH times (third number, ms) must not go backwards")
+        st = Step.new(T.MOUSE, action="move", x=path[-1][0], y=path[-1][1], path=path, duration=path[-1][2])
+        for k, v in opts.items():
+            if k == "duration":
+                st.params["duration"] = max(0, _int(v))
+            else:
+                raise DslError(f"Unknown option '{k}'")
+        return st
     if kw == "MOVE":
         x, y = _point(rest)
         st = Step.new(T.MOUSE, action="move", x=x, y=y)
@@ -771,6 +812,7 @@ def parse_script(text: str) -> tuple[list[Step], list[tuple[int, str]]]:
 
 DSL_HELP = """\
 MOUSE        MOVE (x, y) [Duration: 200]
+             MOVE PATH (x, y, ms) (x, y, ms) ... [Duration: 900]   (recorded movement; Duration rescales it)
              CLICK LEFT (x, y)        CLICK RIGHT          (no point = current position)
              DOUBLECLICK LEFT (x, y)  MOUSEDOWN LEFT (x, y)  MOUSEUP LEFT (x, y)
              SCROLL 3 (x, y)          (positive = up, negative = down)
@@ -785,12 +827,13 @@ LOGIC        LABEL : roam_loop         GOTO : roam_loop
 PIXEL        IF PIXEL AT (x, y) MATCHES #FF8800 [Tol: 10%]     IF PIXEL AT (x, y) NOT MATCHES ...
 IMAGE        IF IMAGE FOUND "enemy.png" [Mask: Diamond, Scale: 0.50-1.50, Tol: 20%, Region: (100,200,400,400)]
              IF IMAGE NOT FOUND "x.png" [Region: Monitor 2]
-             FIND IMAGE "btn.png" [Tol: 15%, Then: Click Left, Timeout: 5000, OnFail: Goto retry]
+             FIND IMAGE "btn.png" [Tol: 15%, Then: Click Left, Timeout: 30s, OnFail: Goto retry]
              options: Mask: Rectangle|Circle|Diamond|Freeform  Scale: a-b  Step: 0.05  Tol: n%
                       Region: Desktop|Monitor N|(x,y,w,h)  Method: CCOEFF|SQDIFF  Gray: yes  ColorCheck: yes
                       Rotate: 30 (search ±30°)  Mode: Features (fast, any rotation)  Perspective: yes
                       Detail: off (allow look-alikes - not recommended)
-TEXT (OCR)   FIND TEXT "LOGAN" [Then: Click Left, Timeout: 5000, OnFail: Goto retry]
+             Timeout: how long to keep looking (default 120s; 10s, 2.5s, 5000ms, Once = no waiting)
+TEXT (OCR)   FIND TEXT "LOGAN" [Then: Click Left, Timeout: 30s, OnFail: Goto retry]
              IF TEXT FOUND "Victory" [Region: (0,0,800,200)]     IF TEXT NOT FOUND "Loading"
              options: Region: ...  Case: yes  Whole: no (also inside longer words)  Similar: 90%
                       Lookalikes: yes (O=0, I=1=l, S=5, B=8)  MinConf: 60%  Index: 2 (2nd match)

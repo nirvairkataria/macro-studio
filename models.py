@@ -120,6 +120,22 @@ def text_defaults() -> dict:
                 occurrence=1, region_mode="desktop", monitor=1, region=[0, 0, 0, 0])
 
 
+DEFAULT_FIND_TIMEOUT_MS = 120_000   # new "Search for image / text" steps wait up to 2 minutes for the target
+
+
+def fmt_ms(ms) -> str:
+    """'250 ms', '5250 ms / 5.25 s' - milliseconds with seconds alongside once it reaches a second."""
+    ms = int(ms or 0)
+    if abs(ms) < 1000:
+        return f"{ms} ms"
+    return f"{ms} ms / {ms / 1000:.3f}".rstrip("0").rstrip(".") + " s"
+
+
+def fmt_secs(ms) -> str:
+    """Timeout in seconds: '120 s', '2.5 s'."""
+    return f"{int(ms or 0) / 1000:.3f}".rstrip("0").rstrip(".") + " s"
+
+
 def default_params(step_type: str) -> dict:
     d: dict
     if step_type == T.MOUSE:
@@ -147,14 +163,14 @@ def default_params(step_type: str) -> dict:
         d["negate"] = False
     elif step_type == T.FIND_IMAGE:
         d = image_defaults()
-        d.update(then="left", offset_x=0, offset_y=0, random=0, timeout=0,
+        d.update(then="left", offset_x=0, offset_y=0, random=0, timeout=DEFAULT_FIND_TIMEOUT_MS,
                  on_fail="continue", fail_label="")
     elif step_type == T.IF_TEXT:
         d = text_defaults()
         d["negate"] = False
     elif step_type == T.FIND_TEXT:
         d = text_defaults()
-        d.update(then="left", offset_x=0, offset_y=0, random=0, timeout=0,
+        d.update(then="left", offset_x=0, offset_y=0, random=0, timeout=DEFAULT_FIND_TIMEOUT_MS,
                  on_fail="continue", fail_label="")
     elif step_type == T.REPEAT:
         d = dict(count=10)   # -1 = infinite
