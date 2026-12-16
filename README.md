@@ -3,7 +3,32 @@
 A dark-mode Windows macro recorder and visual automation tool in the spirit of Bartels Media Macro Recorder: a
 simple step list, real control flow, and a shape-masked, multi-scale image-matching engine.
 
-## Setup (Windows 10/11)
+## Install and update (Windows 10/11)
+
+1. Download **[MacroStudio-Setup.bat](https://github.com/nirvairkataria/macro-studio/blob/main/install/MacroStudio-Setup.bat)**:
+   on that page, click the *Download raw file* button (↓).
+2. Double-click it. If Windows shows *"Windows protected your PC"*, click *More info → Run anyway*.
+
+It installs Python 3.12 if you don't have it (for your account only, no admin needed). It also downloads Macro
+Studio, installs its packages and adds **Macro Studio** to the Start menu and desktop. It asks once whether to
+add text recognition (OCR) for *Search for text* steps.
+
+**Updating:** use *Help → Check for updates…*. The app also checks once a day by itself and shows an *Update
+available* button in the status bar. Click it, read the list of changes, and choose *Update now*. The app closes,
+updates and restarts itself. You can also run *Update Macro Studio* from the Start menu, or run the same
+`MacroStudio-Setup.bat` again.
+
+**Your macros are safe during updates.** They live in **Documents\Macro Studio**, which the updater never
+touches. Save and Open dialogs start there. Settings stay in `%APPDATA%\MacroStudio`. Only the program folder
+(`%LOCALAPPDATA%\MacroStudio\app`) is replaced, and a few more safety nets apply:
+
+* The previous version is kept (`app.previous`). If the new one fails to install or fails its start-up check,
+  it is put back automatically.
+* Files of yours found in the program folder (for example a macro saved there) are copied to
+  *Documents\Macro Studio\Recovered from program folder* first.
+* Python packages are only reinstalled when `requirements.txt` changed, so most updates take seconds.
+
+### Manual setup (developers)
 
 1. Install **Python 3.10–3.13** (64-bit) from python.org and tick *"Add python.exe to PATH"*.
 2. Open a terminal in this folder and create a virtual environment:
@@ -26,8 +51,11 @@ pip install -r requirements.txt
 python main.py
 ```
 
+A copy set up this way updates with `git pull`.
+
 **Games:** many games (including Wizard101) ignore input from programs that run with lower privileges than the
-game. If clicks or keys don't register, start your terminal **as Administrator** and run `python main.py` from there.
+game. If clicks or keys don't register, right-click the *Macro Studio* shortcut, choose *Properties → Advanced*,
+tick *Run as administrator*, and start it again. For a manual setup, start your terminal as Administrator instead.
 
 **Optional OCR** (the *Search for text* and *If text found* steps): install Tesseract from
 https://github.com/UB-Mannheim/tesseract/wiki and then run `pip install pytesseract`. Alternatively, run
@@ -64,6 +92,13 @@ All hotkeys can be changed under **Settings → Hotkeys**, and combos like `ctrl
   100%. Two enchantments of the same spell card scored 100% vs ≤ 2%, and the same card with one damage digit
   changed scored ≤ 62%. When the target is shown smaller than it was captured, the comparison uses the detail
   the screen can actually show, so shrunken cards still score above 90%.
+  Rendering noise doesn't count against a match. Sub-pixel shifts, ±4% size, a slight tilt, brightness or tint
+  changes, blur, JPEG artefacts, background showing through rounded corners and a hover glow on the outline all
+  scored 84–99% on a card test.
+  Keep the part that matters a few pixels inside your capture: a thin band along the outline is ignored.
+* **Games that draw their own mouse pointer**: Windows screenshots don't include the normal pointer. If a game
+  draws its own, or highlights whatever the pointer is over, turn on *Settings → Playback → Move the mouse off
+  the search area while taking the screenshot*.
 * **Mode / Rotation**:
   * *Template* (default) compares pixels, works for every image and tolerates about ±10° of rotation even at 0.
     Set *Rotation ± N°* to search tilted copies too. Up to ±30° takes about 1.5 s on a 1600×1000 area; ±180° takes
@@ -140,6 +175,7 @@ import it.
 | `dsl.py` | Code View language: generator, parser and the descriptions shown in the list. |
 | `vision.py` | `mss` capture, multi-scale/rotation masked template matching (coarse-to-fine), SIFT feature matching, sub-pixel alignment + detail verification, pixel checks, OCR word location. |
 | `importers.py` | Import of Macro Recorder *Export to CSV* files. |
+| `updater.py`, `install/` | *Check for updates* and the one-click installer/updater (`MacroStudio-Setup.bat` + `setup.ps1`). |
 | `engine.py` | `QThread` playback: IF/ELSE/ENDIF, REPEAT/BREAK, LABEL/GOTO, variables, safe expressions, input backend. |
 | `recorder.py` | Global `pynput` recording and conversion into steps. |
 | `snipper.py` | Multi-monitor capture overlay (shapes, region, eyedropper) and the match highlight. |

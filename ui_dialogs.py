@@ -1567,12 +1567,21 @@ class SettingsDialog(QDialog):
         self.highlight.setChecked(bool(d.get("highlight_matches", True)))
         self.min_play = QCheckBox("Minimize window while playing")
         self.min_play.setChecked(bool(d.get("minimize_on_play", False)))
+        self.park = QCheckBox("Move the mouse off the search area while taking the screenshot")
+        self.park.setToolTip("For games that draw their own mouse pointer or highlight/enlarge what the pointer "
+                             "is over. Windows screenshots never include the normal pointer, so most people "
+                             "don't need this. The pointer goes straight back afterwards.")
+        self.park.setChecked(bool(d.get("park_mouse", False)))
+        self.upd = QCheckBox("Check for updates when Macro Studio starts (once a day)")
+        self.upd.setChecked(bool(d.get("check_updates", True)))
         pf.addRow("Keyboard / mouse backend", self.backend)
         pf.addRow("Delay between move and click", self.click_delay)
         pf.addRow("Re-scan interval (Search with wait)", self.scan_iv)
         pf.addRow("", self.fast)
         pf.addRow("", self.highlight)
         pf.addRow("", self.min_play)
+        pf.addRow("", self.park)
+        pf.addRow("", self.upd)
         tabs.addTab(pb, "Playback")
 
         # recording
@@ -1644,6 +1653,7 @@ class SettingsDialog(QDialog):
         d.update(key_backend=self.backend.currentData(), click_delay_ms=self.click_delay.value(),
                  search_interval_ms=self.scan_iv.value(), fast_search=self.fast.isChecked(),
                  highlight_matches=self.highlight.isChecked(), minimize_on_play=self.min_play.isChecked(),
+                 park_mouse=self.park.isChecked(), check_updates=self.upd.isChecked(),
                  record_mouse_moves=self.rec_moves.isChecked(), move_sample_ms=self.move_ms.value(),
                  record_waits=self.rec_waits.isChecked(), min_wait_ms=self.min_wait.value(),
                  minimize_on_record=self.min_rec.isChecked(), ocr_engine=self.ocr.currentData(),

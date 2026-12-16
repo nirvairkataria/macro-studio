@@ -9,8 +9,8 @@ import json
 import os
 import time
 
-from PySide6.QtCore import (QAbstractTableModel, QByteArray, QMimeData, QModelIndex, QRect, QSize, Qt, QTimer,
-                            Signal)
+from PySide6.QtCore import (QAbstractTableModel, QByteArray, QMimeData, QModelIndex, QRect, QSize, Qt, QThread,
+                            QTimer, Signal)
 from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QGuiApplication, QKeySequence, QPainter, QPen,
                            QPixmap, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextFormat)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDockWidget, QDoubleSpinBox, QFileDialog, QFrame,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDockWidget, QDo
                                QTableView, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QToolButton,
                                QVBoxLayout, QWidget)
 
+import updater
 import vision
 from dsl import DSL_HELP, describe, parse_script, step_to_line, to_script
 from engine import PlaybackEngine
@@ -628,6 +629,11 @@ class MainWindow(QMainWindow):
         self._update_title()
         self._update_state_ui()
         self.log_message("info", f"{APP_NAME} {APP_VERSION} ready. Hotkeys: " + self._hotkey_summary())
+        self._update_info = None
+        self._update_worker = None
+        if self.settings.get("check_updates", True) and \
+                time.time() - float(self.settings.get("last_update_check", 0) or 0) > 20 * 3600:
+            QTimer.singleShot(3000, lambda: self.check_updates(manual=False))
         try:
             mons = vision.monitors()[1:]
             self.log_message("info", "Monitors: " + "; ".join(
@@ -710,6 +716,8 @@ class MainWindow(QMainWindow):
         hm = mb.addMenu("&Help")
         hm.addAction(self._act("Code View syntax…", self.show_syntax))
         hm.addAction(self._act("Load example macro", self.load_example))
+        hm.addSeparator()
+        hm.addAction(self._act("Check for updates…", lambda: self.check_updates(manual=True)))
         hm.addAction(self._act("About", self.about))
 
     def _fill_insert_menu(self, menu: QMenu, items):
@@ -897,6 +905,11 @@ class MainWindow(QMainWindow):
         self.st_hot.setObjectName("Hint")
         sb.addWidget(self.st_state)
         sb.addWidget(self.st_line, 1)
+        self.st_update = QPushButton("⬆  Update available")
+        self.st_update.setObjectName("Primary")
+        self.st_update.setVisible(False)
+        self.st_update.clicked.connect(lambda: self._offer_update(self._update_info))
+        sb.addPermanentWidget(self.st_update)
         sb.addPermanentWidget(self.st_hot)
         self.st_hot.setText(self._hotkey_summary())
 
@@ -1276,7 +1289,7 @@ class MainWindow(QMainWindow):
         if self.state != "idle" or not self._confirm_discard():
             return
         if not path:
-            path, _ = QFileDialog.getOpenFileName(self, "Open macro", "",
+            path, _ = QFileDialog.getOpenFileName(self, "Open macro", self._macro_dir(),
                                                   "Macro files (*.json);;Macro Recorder CSV export (*.csv)")
         if not path:
             return
@@ -1290,12 +1303,20 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Open failed", f"Could not open {path}:\n{e}")
 
+    def _macro_dir(self) -> str:
+        if self.macro.path:
+            return os.path.dirname(self.macro.path)
+        recent = self.settings.get("recent_files", [])
+        if recent and os.path.isdir(os.path.dirname(recent[0])):
+            return os.path.dirname(recent[0])
+        return updater.default_macro_dir()
+
     def import_macrorecorder(self, path=None, confirmed=False):
         """Macro Recorder 'Export to CSV' file -> new (unsaved) macro."""
         if self.state != "idle" or (not confirmed and not self._confirm_discard()):
             return
         if not path:
-            path, _ = QFileDialog.getOpenFileName(self, "Import Macro Recorder CSV", "",
+            path, _ = QFileDialog.getOpenFileName(self, "Import Macro Recorder CSV", self._macro_dir(),
                                                   "Macro Recorder CSV export (*.csv);;All files (*)")
         if not path:
             return
@@ -1314,6 +1335,78 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Macro Recorder import", rep.summary() +
                                 "\n\nSave it with File » Save As to keep it as a Macro Studio macro.")
 
+    # ------------------------------------------------------------ updates
+    def check_updates(self, manual=False):
+        if self._update_worker is not None:
+            return
+        if manual:
+            self.log_message("info", "Checking for updates…")
+        w = _UpdateWorker(self)
+        w.result.connect(lambda r, m=manual: self._update_checked(r, m))
+        self._update_worker = w
+        w.start()
+
+    def _update_checked(self, r, manual):
+        self._update_worker.wait()
+        self._update_worker = None
+        if isinstance(r, Exception):
+            if manual:
+                QMessageBox.warning(self, "Check for updates", str(r))
+            return
+        self.settings.data["last_update_check"] = time.time()
+        try:
+            self.settings.save()
+        except Exception:
+            pass
+        self._update_info = r
+        if r.available and r.managed:
+            self.st_update.setVisible(True)
+            self.log_message("ok", f"Update available: {r.latest_message}  (Help → Check for updates, or the "
+                                   f"button in the status bar)")
+            if manual:
+                self._offer_update(r)
+        elif manual:
+            if not r.managed:
+                how = ("This copy is a git checkout - update it with <b>git pull</b>." if r.is_git else
+                       "This copy wasn't installed with <b>MacroStudio-Setup.bat</b>, so it can't update itself.")
+                QMessageBox.information(
+                    self, "Check for updates",
+                    f"{how}<br><br>Latest version: {html.escape(r.latest_message)}<br><br>To get a copy that updates "
+                    f"itself, download <a href='{updater.SETUP_URL}'>MacroStudio-Setup.bat</a> and double-click it. "
+                    "Your macros and settings are kept.")
+            else:
+                QMessageBox.information(self, "Check for updates",
+                                        f"You have the latest version.<br><br>{html.escape(r.latest_message)}")
+
+    def _offer_update(self, r):
+        if r is None:
+            return
+        items = "".join(f"<li>{html.escape(c)}</li>" for c in r.changes[:12])
+        box = QMessageBox(self)
+        box.setWindowTitle("Update available")
+        box.setTextFormat(Qt.RichText)
+        box.setText(f"<b>A new version of {APP_NAME} is available.</b><ul>{items}</ul>"
+                    "Updating downloads it, replaces the program files and restarts the app. "
+                    "Your macros and settings are not touched.")
+        now = box.addButton("Update now", QMessageBox.AcceptRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is not now:
+            return
+        if self.state != "idle":
+            QMessageBox.information(self, "Update", "Stop the macro first.")
+            return
+        if not self._confirm_discard():
+            return
+        try:
+            updater.start_update(r)
+        except Exception as e:
+            QMessageBox.warning(self, "Update", str(e))
+            return
+        self.dirty = False
+        self.log_message("info", "Updating – Macro Studio will restart by itself.")
+        QTimer.singleShot(200, QApplication.instance().quit)
+
     def _fill_recent(self):
         self.recent_menu.clear()
         for p in self.settings.get("recent_files", []):
@@ -1328,7 +1421,8 @@ class MainWindow(QMainWindow):
         return self._save_to(self.macro.path)
 
     def save_macro_as(self) -> bool:
-        path, _ = QFileDialog.getSaveFileName(self, "Save macro", f"{self.macro.name}.json", "Macro files (*.json)")
+        start = self.macro.path or os.path.join(self._macro_dir(), f"{self.macro.name}.json")
+        path, _ = QFileDialog.getSaveFileName(self, "Save macro", start, "Macro files (*.json)")
         if not path:
             return False
         if not path.lower().endswith(".json"):
@@ -1621,3 +1715,13 @@ class MainWindow(QMainWindow):
         self.hotkeys.stop()
         self.settings.save()
         e.accept()
+
+
+class _UpdateWorker(QThread):
+    result = Signal(object)        # updater.UpdateInfo or Exception
+
+    def run(self):
+        try:
+            self.result.emit(updater.check())
+        except Exception as e:  # noqa: BLE001
+            self.result.emit(e)

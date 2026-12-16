@@ -27,6 +27,9 @@ DEFAULTS = {
     "ocr_engine": "auto",           # auto | tesseract | easyocr
     "tesseract_cmd": "",
     "highlight_matches": True,      # flash a box around matches during playback
+    "park_mouse": False,
+    "check_updates": True,          # look for a new version (once a day) when the app starts
+    "last_update_check": 0,            # move the pointer off the search area while the screenshot is taken
     "recent_files": [],
 }
 

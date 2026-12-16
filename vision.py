@@ -246,7 +246,7 @@ class MatchResult:
              f"scale {self.scale:.2f}x")
         if abs(self.angle) >= 0.5:
             s += f" rot {self.angle:+.0f}°"
-        if self.detail is not None and self.overall - self.confidence > 0.05:
+        if not self.found and self.detail is not None and self.overall - self.confidence > 0.05:
             s += f" [overall {self.overall * 100:.0f}% but details differ]"
         if self.found:
             s += f" at ({self.cx}, {self.cy})"
@@ -372,34 +372,51 @@ def _gray(img):
     return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
 
 
+BAND_RATIO = 0.06
+
+
 def detail_score(patch_gray, tpl_gray, mask) -> float | None:
     """1 = every local area matches, 0 (or less) = some area differs as much as the template's contrast.
     Gain/offset are fitted first (lighting changes are ignored); both images are lightly smoothed so
     resampling from scaling/rotation doesn't count, while different glyphs/details still do."""
     th, tw = tpl_gray.shape[:2]
     m = (mask > 0).astype(np.float32) if mask is not None else np.ones((th, tw), np.float32)
-    if min(th, tw) >= 16:
-        m = cv2.erode(m, np.ones((3, 3), np.uint8))
+    # ignore a thin band along the outline: background showing through rounded corners, a hover glow,
+    # anti-aliased or slightly cropped edges change there from one frame to the next without the
+    # target being any different
+    band = int(np.clip(round(min(th, tw) * BAND_RATIO), 1, 10)) if min(th, tw) >= 16 else 0
+    if band:
+        m = cv2.erode(np.pad(m, 1), np.ones((2 * band + 1, 2 * band + 1), np.uint8))[1:-1, 1:-1]
     sel = m > 0
     if sel.sum() < 30:
         return None
     sigma = 1.0 if min(th, tw) >= 24 else 0.7
-    g_t = cv2.GaussianBlur(tpl_gray.astype(np.float32), (0, 0), sigma)
-    g_p = cv2.GaussianBlur(patch_gray.astype(np.float32), (0, 0), sigma)
-    contrast = float(g_t[sel].std())
+    t32, p32 = tpl_gray.astype(np.float32), patch_gray.astype(np.float32)
+    g_t0 = cv2.GaussianBlur(t32, (0, 0), sigma)
+    contrast = float(g_t0[sel].std())
     if contrast < 6.0:
         return None          # flat template: nothing to compare in detail
-    A = np.vstack([g_p[sel], np.ones(int(sel.sum()), np.float32)]).T
-    coef, *_ = np.linalg.lstsq(A, g_t[sel], rcond=None)
-    if coef[0] <= 0:
-        return 0.0           # inverted contrast is not a match
-    r = np.abs(g_p * coef[0] + coef[1] - g_t) * m
     k = int(np.clip(round(min(th, tw) * 0.10), 5, 25))
-    num = cv2.boxFilter(r, -1, (k, k), normalize=False)
     den = cv2.boxFilter(m, -1, (k, k), normalize=False)
-    local = num / np.maximum(den, 1.0)
-    local[den < 0.6 * k * k] = 0.0
-    return float(np.clip(1.0 - local.max() / contrast, -1.0, 1.0))
+    ones = np.ones(int(sel.sum()), np.float32)
+    best = None
+    # One of the two images may be softer (sub-pixel position, scaling, a blurry capture or video
+    # compression). Bring the sharper one down to the softer one's level before comparing: that never
+    # turns a different digit, letter or icon into the same one, but stops sharpness alone from counting.
+    for st, sp in ((1.0, 1.0), (1.5, 1.0), (2.1, 1.0), (1.0, 1.5), (1.0, 2.1)):
+        g_t = g_t0 if st == 1.0 else cv2.GaussianBlur(t32, (0, 0), sigma * st)
+        g_p = cv2.GaussianBlur(p32, (0, 0), sigma * sp)
+        coef, *_ = np.linalg.lstsq(np.vstack([g_p[sel], ones]).T, g_t[sel], rcond=None)
+        if coef[0] <= 0:
+            continue         # inverted contrast is not a match
+        r = np.abs(g_p * coef[0] + coef[1] - g_t) * m
+        local = cv2.boxFilter(r, -1, (k, k), normalize=False) / np.maximum(den, 1.0)
+        local[den < 0.6 * k * k] = 0.0
+        worst = float(local.max())
+        best = worst if best is None else min(best, worst)
+    if best is None:
+        return 0.0
+    return float(np.clip(1.0 - best / contrast, -1.0, 1.0))
 
 
 def polish(hay, H, tpl, mask, perspective=False):
@@ -540,7 +557,7 @@ def _same_place(a, b) -> bool:
 def _candidate_from_H(hay, H, tpl, mask, p, origin, s, angle) -> Candidate:
     th, tw = tpl.shape[:2]
     v = verify(hay, H, tpl, mask, p)
-    if v["final"] > 0.3:
+    if v["overall"] > 0.45:     # roughly right: align precisely before judging the details
         H2 = polish(hay, H, tpl, mask)
         if H2 is not H:
             v2 = verify(hay, H2, tpl, mask, p)

@@ -395,9 +395,30 @@ class PlaybackEngine(QThread):
             self.vars["match_x"], self.vars["match_y"] = res.cx, res.cy
         self._emit_vars()
 
+    def _screenshot(self, p: dict):
+        """None = let vision grab the region itself. With 'park_mouse', the pointer is moved off the search
+        area for the moment of the screenshot (games that draw their own pointer or hover effects)."""
+        if not self.settings.get("park_mouse") or self.backend is None:
+            return None
+        rx, ry, rw, rh = vision.resolve_region(p)
+        mx, my = self.backend.position()
+        if not (rx <= mx < rx + rw and ry <= my < ry + rh):
+            return None
+        vx, vy, vw, vh = vision.virtual_rect()
+        # just outside the region if there is room, otherwise a screen corner
+        spots = [(rx + rw + 8, my), (rx - 8, my), (mx, ry + rh + 8), (mx, ry - 8), (vx + 2, vy + vh - 3)]
+        px, py = next(((x, y) for x, y in spots if vx <= x < vx + vw and vy <= y < vy + vh
+                       and not (rx <= x < rx + rw and ry <= y < ry + rh)), spots[-1])
+        self.backend.move(px, py)
+        time.sleep(0.06)                    # let the game drop its hover effect / redraw its pointer
+        try:
+            return vision.grab((rx, ry, rw, rh))
+        finally:
+            self.backend.move(mx, my)
+
     def _image_search(self, i: int, s: Step) -> vision.MatchResult:
-        res = vision.find_image(self.assets_dir, s.params, fast=bool(self.settings.get("fast_search", True)),
-                                stop_event=self._stop)
+        res = vision.find_image(self.assets_dir, s.params, screenshot=self._screenshot(s.params),
+                                fast=bool(self.settings.get("fast_search", True)), stop_event=self._stop)
         self.log.emit("match", f"L{i + 1} {s.params.get('template')}: {res.summary()}")
         self._set_match_vars(res)
         if res.found:
@@ -408,7 +429,8 @@ class PlaybackEngine(QThread):
 
     def _text_search(self, i: int, s: Step) -> vision.MatchResult:
         res = vision.find_text(s.params, self.settings.get("ocr_engine", "auto"),
-                               self.settings.get("tesseract_cmd", ""), stop_event=self._stop)
+                               self.settings.get("tesseract_cmd", ""), screenshot=self._screenshot(s.params),
+                               stop_event=self._stop)
         self.vars["ocr_text"] = " ".join(res.ocr_text.split())[:200]
         self.log.emit("match", f"L{i + 1} text {s.params.get('text', '')!r}: {res.summary()}")
         self._set_match_vars(res)
