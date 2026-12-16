@@ -394,7 +394,7 @@ def detail_score(patch_gray, tpl_gray, mask) -> float | None:
     if coef[0] <= 0:
         return 0.0           # inverted contrast is not a match
     r = np.abs(g_p * coef[0] + coef[1] - g_t) * m
-    k = int(np.clip(round(min(th, tw) * 0.14), 5, 25))
+    k = int(np.clip(round(min(th, tw) * 0.10), 5, 25))
     num = cv2.boxFilter(r, -1, (k, k), normalize=False)
     den = cv2.boxFilter(m, -1, (k, k), normalize=False)
     local = num / np.maximum(den, 1.0)
@@ -461,6 +461,13 @@ def verify(hay, H, tpl, mask, p) -> dict:
     total = (th * tw) if mask is None else int((mask > 0).sum())
     if int((m > 0).sum()) < 0.7 * max(1, total):
         return {"overall": 0.0, "detail": None, "final": 0.0, "color_ok": False}   # mostly off-screen
+    s = float(np.sqrt(abs(np.linalg.det(H[:2, :2]))))
+    if s < 0.95 and min(th, tw) * s >= 6:
+        # the target is shown smaller than it was captured, so the screen simply has less detail:
+        # compare against the template as it looks at that size, not against detail that can't be there
+        sw, sh = max(1, int(round(tw * s))), max(1, int(round(th * s)))
+        tpl = cv2.resize(cv2.resize(tpl, (sw, sh), interpolation=cv2.INTER_AREA), (tw, th),
+                         interpolation=cv2.INTER_LINEAR)
     gray = bool(p.get("grayscale"))
     a, b = (_gray(patch), _gray(tpl)) if gray else (patch, tpl)
     mm = None if (m > 0).all() else m

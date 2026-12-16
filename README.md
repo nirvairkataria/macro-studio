@@ -60,8 +60,10 @@ All hotkeys can be changed under **Settings → Hotkeys**, and combos like `ctrl
 * **Detail check (reject look-alikes)**, on by default: after a candidate is found, it is straightened to the
   template's size and angle and compared area by area. The same button with a different letter, number or
   symbol is rejected even when the overall shape matches well. On a test screen, the same game font reading
-  *L0GAN*, *SLOGAN* or *LOGANS* scored 92–96% overall but was rejected (50% and 0%), while the real *LOGAN* scored
-  100%.
+  *L0GAN*, *SLOGAN* or *LOGANS* scored 92–96% overall but was rejected (below 50%), while the real *LOGAN* scored
+  100%. Two enchantments of the same spell card scored 100% vs ≤ 2%, and the same card with one damage digit
+  changed scored ≤ 62%. When the target is shown smaller than it was captured, the comparison uses the detail
+  the screen can actually show, so shrunken cards still score above 90%.
 * **Mode / Rotation**:
   * *Template* (default) compares pixels, works for every image and tolerates about ±10° of rotation even at 0.
     Set *Rotation ± N°* to search tilted copies too. Up to ±30° takes about 1.5 s on a 1600×1000 area; ±180° takes
