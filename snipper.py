@@ -153,8 +153,8 @@ class SnipOverlay(QWidget):
     cancelled = Signal()
     shape_changed = Signal(str)
 
-    def __init__(self, session: "SnipSession", screen, mon: dict):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+    def __init__(self, session: "SnipSession", screen, mon: dict, parent: QWidget | None = None):
+        super().__init__(parent, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.session = session
         self.scr = screen
         self.mon = mon
@@ -460,17 +460,26 @@ class SnipSession(QObject):
             self._end(None)
             raise
         under = QGuiApplication.screenAt(QCursor.pos())
+        # The editor that started the pick is usually a modal dialog, which blocks mouse and keyboard input to
+        # every other window. So the first overlay is itself application-modal (it sits on top of the dialog
+        # and receives all input), and the overlays for other monitors are its children, which a modal window
+        # doesn't block.
+        first = None
         for scr, mon in self.mapper.pairs:
-            ov = SnipOverlay(self, scr, mon)
+            ov = SnipOverlay(self, scr, mon, first)
+            if first is None:
+                first = ov
+                ov.setWindowModality(Qt.ApplicationModal)
             ov.done.connect(self._end)
             ov.cancelled.connect(lambda: self._end(None))
             ov.show()
             self.overlays.append(ov)
-            if scr is under:
+            ov.cur = QPointF(ov.mapFromGlobal(QCursor.pos()))
+        for ov in self.overlays:
+            if ov.scr is under or len(self.overlays) == 1:
                 ov.raise_()
                 ov.activateWindow()
                 ov.setFocus()
-            ov.cur = QPointF(ov.mapFromGlobal(QCursor.pos()))
 
     def set_mode(self, mode):
         self.mode = mode
@@ -481,8 +490,11 @@ class SnipSession(QObject):
         if self._closed:
             return
         self._closed = True
-        for ov in self.overlays:
-            ov.close()
+        for ov in reversed(self.overlays):        # children first, the modal parent last
+            try:
+                ov.close()
+            except RuntimeError:                  # already deleted with its parent
+                pass
         self.overlays = []
         if self._hidden:
             self._hidden.__exit__(None, None, None)
