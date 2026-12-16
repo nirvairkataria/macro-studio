@@ -61,6 +61,17 @@ All hotkeys can be changed under **Settings → Hotkeys**, and combos like `ctrl
   faster.
 * **Test Match**: scans the screen right away, then draws a glowing box around the best hit with its confidence
   and scale.
+* **Auto-Find…** (in the image step editor, or right-click an image step → *Auto-Find on screen*): checks whether
+  the step will work. It sweeps the whole scale range while a big meter shows the best confidence climbing and a
+  glowing box follows the best spot on screen. Afterwards it ranks every distinct candidate (click one to
+  highlight it) and gives a verdict:
+  * **Strong, unique match**: the target beats every other spot by a wide margin.
+  * **Ambiguous**: something else on screen scores almost as high, so the macro could click the wrong thing.
+    Shrink the search region or use a mask.
+  * **Weak**: the best spot is low, so the image probably isn't visible, or the scale range or mask is wrong.
+
+  It also suggests a tolerance halfway between the real target and the best false hit. *Apply + lock scale*
+  additionally narrows the scale range to the size it found (±0.10×), which makes playback searches much faster.
 * After a match, `Click found image` clicks its centre, with an optional offset and random radius. The variables
   `$match_x`, `$match_y`, `$match_conf`, `$match_scale` and `$found` are set.
 * **Search for image** is a find-and-click step. It can keep scanning until a timeout, and then continue, stop,

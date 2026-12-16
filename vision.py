@@ -264,8 +264,8 @@ def _resize(img, w, h, nearest=False):
     return cv2.resize(img, (max(1, int(w)), max(1, int(h))), interpolation=interp)
 
 
-def _match(hay, tpl, mask, method):
-    """Return (best_confidence, (x, y)) where confidence is in [0, 1] (higher is better)."""
+def _conf_map(hay, tpl, mask, method):
+    """Confidence map in [0, 1] (higher is better) for every top-left position."""
     if method == "ccoeff" and float(tpl.std()) < 1.0:
         method = "sqdiff"      # flat template -> CCOEFF undefined
     if method == "sqdiff":
@@ -279,7 +279,12 @@ def _match(hay, tpl, mask, method):
         res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
         res[res > 1.01] = 0.0   # masked CCOEFF can explode on flat areas
         conf = np.clip(res, 0.0, 1.0)
-    _, maxv, _, maxloc = cv2.minMaxLoc(conf)
+    return conf
+
+
+def _match(hay, tpl, mask, method):
+    """Return (best_confidence, (x, y)) where confidence is in [0, 1] (higher is better)."""
+    _, maxv, _, maxloc = cv2.minMaxLoc(_conf_map(hay, tpl, mask, method))
     return float(maxv), maxloc
 
 
@@ -379,6 +384,18 @@ def match_template(hay: np.ndarray, tpl: np.ndarray, mask, scales: list[float], 
     return best
 
 
+def color_check(hay, x, y, w, h, tpl, mask, tolerance):
+    """Compare mean colour inside the mask. Returns (ok, diff, limit)."""
+    patch = hay[y:y + h, x:x + w]
+    limit = max(8.0, 255.0 * float(tolerance) / 100.0 * 0.6)
+    if patch.shape[0] != h or patch.shape[1] != w or hay.ndim != 3:
+        return True, 0.0, limit
+    t2 = _resize(tpl, w, h)
+    m2 = _resize(mask, w, h, nearest=True) if mask is not None else None
+    diff = float(np.abs(_mean_color(patch, m2) - _mean_color(t2, m2)).max())
+    return diff <= limit, diff, limit
+
+
 def find_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=None) -> MatchResult:
     """High level image search for IF IMAGE / FIND IMAGE step params."""
     t0 = time.perf_counter()
@@ -395,17 +412,200 @@ def find_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=
     res = MatchResult(found=conf >= threshold, x=rx + int(x), y=ry + int(y), w=int(w), h=int(h),
                       confidence=max(0.0, conf), scale=scale, shape=p.get("shape", "rect"), threshold=threshold)
     if res.found and p.get("color_check") and w > 0 and h > 0:
-        patch = hay[int(y):int(y) + int(h), int(x):int(x) + int(w)]
-        if patch.shape[0] == h and patch.shape[1] == w:
-            t2 = _resize(tpl, w, h)
-            m2 = _resize(mask, w, h, nearest=True) if mask is not None else None
-            diff = np.abs(_mean_color(patch, m2) - _mean_color(t2, m2)).max()
-            limit = max(8.0, 255.0 * float(p.get("tolerance", 20)) / 100.0 * 0.6)
-            if diff > limit:
-                res.found = False
-                res.note = f"(colour check failed: Δ{diff:.0f} > {limit:.0f})"
+        ok, diff, limit = color_check(hay, int(x), int(y), int(w), int(h), tpl, mask, p.get("tolerance", 20))
+        if not ok:
+            res.found = False
+            res.note = f"(colour check failed: Δ{diff:.0f} > {limit:.0f})"
     res.elapsed_ms = (time.perf_counter() - t0) * 1000
     return res
+
+
+# --------------------------------------------------------------------------- #
+#  Auto-find: scan everything, rank candidates, suggest a tolerance
+# --------------------------------------------------------------------------- #
+@dataclass
+class Candidate:
+    x: int
+    y: int
+    w: int
+    h: int
+    confidence: float
+    scale: float
+    color_ok: bool = True
+
+    @property
+    def rect(self):
+        return self.x, self.y, self.w, self.h
+
+
+@dataclass
+class AutoFindReport:
+    candidates: list            # best first, distinct locations
+    best: Candidate | None
+    runner_up: Candidate | None
+    suggested_tolerance: int | None
+    verdict: str                # "great" | "ok" | "ambiguous" | "weak" | "none"
+    message: str
+    elapsed_ms: float = 0.0
+
+
+def _peaks(conf, k, w, h):
+    """Top-k peaks of a confidence map that are at least half a template apart."""
+    cm = conf.copy()
+    out = []
+    for _ in range(k):
+        _, mv, _, (x, y) = cv2.minMaxLoc(cm)
+        if mv <= 0.0:
+            break
+        out.append((float(mv), (x, y)))
+        cm[max(0, y - h // 2):y + h // 2 + 1, max(0, x - w // 2):x + w // 2 + 1] = 0.0
+    return out
+
+
+def _same_place(a, b) -> bool:
+    ax, ay = a[0] + a[2] / 2, a[1] + a[3] / 2
+    bx, by = b[0] + b[2] / 2, b[1] + b[3] / 2
+    return abs(ax - bx) < 0.5 * max(a[2], b[2]) and abs(ay - by) < 0.5 * max(a[3], b[3])
+
+
+def suggest_tolerance(best: float, runner: float) -> tuple[int, str, str]:
+    """Pick a threshold between the true hit and the best false hit, with a safety margin
+    for lighting / animation changes. Returns (tolerance %, verdict, explanation)."""
+    gap = best - runner
+    if best < 0.6:
+        tol = int(np.ceil((1 - best + 0.02) * 100))
+        return (min(95, tol), "weak",
+                f"Best spot only scores {best * 100:.0f}%. The image is probably not on screen, or the scale "
+                "range / mask doesn't fit. Try a wider scale range, a different mask, or re-capture it.")
+    thr = runner + gap * 0.6
+    thr = min(thr, best - 0.02)           # always accept the real target
+    thr = max(thr, 0.5)
+    tol = int(np.floor((1 - thr) * 100))
+    tol = max(tol, int(np.ceil((1 - best + 0.01) * 100)), 1)
+    if gap < 0.08:
+        return (tol, "ambiguous",
+                f"Another spot scores {runner * 100:.0f}% – almost as high as the target "
+                f"({best * 100:.0f}%). Use a smaller search region, a mask, or a more distinctive capture, "
+                "otherwise the macro may click the wrong thing.")
+    if gap < 0.2:
+        return (tol, "ok", f"Clear winner ({best * 100:.0f}%) but the next-best spot reaches "
+                           f"{runner * 100:.0f}%. Suggested tolerance keeps a margin on both sides.")
+    return (tol, "great", f"Strong, unique match: {best * 100:.0f}% vs {runner * 100:.0f}% for the next-best "
+                          "spot. Safe to use a generous tolerance.")
+
+
+def auto_find(hay: np.ndarray, origin: tuple[int, int], tpl: np.ndarray, mask, p: dict,
+              progress=None, stop_event=None, k: int = 6) -> AutoFindReport:
+    """
+    Scan every scale of the step's range, keeping the strongest DISTINCT locations, then
+    re-score them exactly (full resolution, the step's method/colour mode).
+
+    progress(done, total, scale, best_candidate_or_None) is called after every scale;
+    best_candidate is re-scored exactly each time it improves, so its confidence "climbs"
+    towards the final value as the sweep goes on.
+    """
+    t0 = time.perf_counter()
+    ox, oy = origin
+    method = p.get("method", "ccoeff")
+    gray = bool(p.get("grayscale"))
+    scales = sorted(scale_list(p.get("scale_min", 1), p.get("scale_max", 1), p.get("scale_step", 0.05)))
+    step = abs(scales[1] - scales[0]) if len(scales) > 1 else 0.05
+
+    def prep(img):
+        return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+
+    hay_m = prep(hay) if gray else hay
+    tpl_m = prep(tpl) if gray else tpl
+    H, W = hay.shape[:2]
+    th, tw = tpl.shape[:2]
+    smallest = min(th, tw) * min(scales)
+    f = float(min(1.0, max(0.25, 18.0 / max(smallest, 1e-6))))
+    if H * W * f * f < 150_000:
+        f = min(1.0, float(np.sqrt(150_000 / max(1, H * W))))
+    hay_c = prep(hay)
+    tpl_c = prep(tpl)
+    if f < 1.0:
+        hay_c = _resize(hay_c, W * f, H * f)
+
+    def refine(cx, cy, s0):
+        """Exact score near a coarse hit (full-res ROI, scale +- half a step)."""
+        best = None
+        for s in sorted({s for s in (s0 - step / 2, s0, s0 + step / 2) if s > 0}):
+            tws, ths = int(round(tw * s)), int(round(th * s))
+            margin = int(max(6, 2.5 / f + 0.08 * max(tws, ths)))
+            rx0, ry0 = max(0, cx - margin), max(0, cy - margin)
+            rx1, ry1 = min(W, cx + tws + margin), min(H, cy + ths + margin)
+            roi = hay_m[ry0:ry1, rx0:rx1]
+            if tws < 3 or ths < 3 or tws > roi.shape[1] or ths > roi.shape[0]:
+                continue
+            t2 = _resize(tpl_m, tws, ths) if (tws, ths) != (tw, th) else tpl_m
+            m2 = _resize(mask, tws, ths, nearest=True) if mask is not None and (tws, ths) != (tw, th) else mask
+            if m2 is not None and not m2.any():
+                continue
+            conf, (lx, ly) = _match(roi, t2, m2, method)
+            if best is None or conf > best[0]:
+                best = (conf, lx + rx0, ly + ry0, tws, ths, s)
+        if best is None:
+            return None
+        conf, x, y, w, h, s = best
+        ok = True
+        if p.get("color_check"):
+            ok = color_check(hay, x, y, w, h, tpl, mask, p.get("tolerance", 20))[0]
+        return Candidate(ox + x, oy + y, w, h, max(0.0, conf), round(s, 3), ok)
+
+    raw = []                   # (coarse_conf, x_full, y_full, w_full, h_full, scale)
+    live_best: Candidate | None = None
+    live_coarse = -1.0
+    for i, s in enumerate(scales):
+        if stop_event is not None and stop_event.is_set():
+            break
+        tws, ths = int(round(tw * s * f)), int(round(th * s * f))
+        if 3 <= tws <= hay_c.shape[1] and 3 <= ths <= hay_c.shape[0]:
+            t2 = _resize(tpl_c, tws, ths) if (tws, ths) != (tw, th) else tpl_c
+            m2 = _resize(mask, tws, ths, nearest=True) if mask is not None and (tws, ths) != (tw, th) else mask
+            if m2 is None or m2.any():
+                cmap = _conf_map(hay_c, t2, m2, method)
+                for conf, (x, y) in _peaks(cmap, 4, tws, ths):
+                    raw.append((conf, int(x / f), int(y / f), int(round(tw * s)), int(round(th * s)), s))
+                    if conf > live_coarse:
+                        live_coarse = conf
+                        cand = refine(int(x / f), int(y / f), s)
+                        if cand and (live_best is None or cand.confidence > live_best.confidence):
+                            live_best = cand
+        if progress:
+            progress(i + 1, len(scales), s, live_best)
+
+    # distinct coarse locations, strongest first -> exact re-score
+    raw.sort(key=lambda r: -r[0])
+    picked = []
+    for r in raw:
+        rect = (r[1], r[2], r[3], r[4])
+        if not any(_same_place(rect, (q[1], q[2], q[3], q[4])) for q in picked):
+            picked.append(r)
+        if len(picked) >= k * 2:
+            break
+    cands = [c for c in (refine(r[1], r[2], r[5]) for r in picked) if c]
+    if live_best:
+        cands.append(live_best)
+    cands.sort(key=lambda c: (c.color_ok, c.confidence), reverse=True)
+    final = []
+    for c in cands:
+        if not any(_same_place(c.rect, d.rect) for d in final):
+            final.append(c)
+    final = final[:k]
+
+    best = final[0] if final else None
+    runner = final[1] if len(final) > 1 else None
+    if best is None:
+        rep = AutoFindReport([], None, None, None, "none", "Nothing could be scanned – the template is larger "
+                             "than the search region at every scale.")
+    else:
+        tol, verdict, msg = suggest_tolerance(best.confidence, runner.confidence if runner else 0.0)
+        if not best.color_ok:
+            msg += " (Its average colour differs – strict colour check would reject it.)"
+        rep = AutoFindReport(final, best, runner, tol, verdict, msg)
+    rep.elapsed_ms = (time.perf_counter() - t0) * 1000
+    return rep
 
 
 # --------------------------------------------------------------------------- #

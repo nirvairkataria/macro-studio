@@ -8,18 +8,21 @@ from __future__ import annotations
 import copy
 import os
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+import threading
+
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPixmap
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
-                               QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
-                               QRadioButton, QSlider, QSpinBox, QTabWidget, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
+                               QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+                               QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+                               QProgressBar, QPushButton, QRadioButton, QSlider, QSpinBox, QTableWidget,
+                               QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 import vision
 from hotkeys import COMMON_KEYS, normalize_key
 from models import (COMPARE_OPS, FIND_THEN, IF_TYPES, SHAPE_NAMES, STEP_INFO, Step, T, mask_name_for)
 from settings import HOTKEY_LABELS
-from snipper import SnipSession, flash_match, hidden_windows, template_preview
+from snipper import HighlightOverlay, SnipSession, flash_match, hidden_windows, template_preview
 from theme import shape_icon, step_icon, tool_icon
 
 COORD_MIN, COORD_MAX = -32768, 32767
@@ -775,9 +778,14 @@ class ImageEditor(Editor):
         tb.setObjectName("Primary")
         tb.setToolTip("Scan the screen now and highlight the best match")
         tb.clicked.connect(self._test)
+        af = QPushButton(tool_icon("pick", 18), "  Auto-Find…")
+        af.setToolTip("Scan the whole range, watch the confidence climb, see every candidate on screen "
+                      "and get a suggested tolerance")
+        af.clicked.connect(self._auto_find)
         self.result = QLabel("")
         self.result.setWordWrap(True)
         trow.addWidget(tb)
+        trow.addWidget(af)
         trow.addWidget(self.result, 1)
         root.addLayout(trow)
         self._refresh_preview()
@@ -903,6 +911,20 @@ class ImageEditor(Editor):
             self.result.setText(f"Error: {e}")
             self.result.setStyleSheet("color:#ff5c5c")
 
+    def _auto_find(self):
+        p = self.params()
+        if not p.get("template"):
+            self.result.setText("Capture or import an image first.")
+            return
+        dlg = AutoFindDialog(self.macro.assets_dir, p, self)
+        if dlg.exec() and dlg.applied:
+            a = dlg.applied
+            self.tol.setValue(int(a["tolerance"]))
+            self.smin.setValue(a["scale_min"])
+            self.smax.setValue(a["scale_max"])
+            self.result.setText(dlg.summary)
+            self.result.setStyleSheet("color:#3ddc84; font-weight:600")
+
     def validate(self):
         if not self.p.get("template"):
             return "Capture or import a template image first."
@@ -928,6 +950,287 @@ class ImageEditor(Editor):
                      random=self.rnd.value(), timeout=self.timeout.value(), on_fail=self.onfail.currentData(),
                      fail_label=self.fail_label.currentText().strip())
         return p
+
+
+# --------------------------------------------------------------------------- #
+#  Auto-Find
+# --------------------------------------------------------------------------- #
+def conf_color(conf: float, threshold: float) -> str:
+    if conf >= threshold:
+        return "#39ff88"
+    if conf >= threshold - 0.12:
+        return "#ffcc4d"
+    return "#ff5c5c"
+
+
+class AutoFindWorker(QThread):
+    progress = Signal(int, int, float, object)
+    done = Signal(object)          # AutoFindReport or Exception
+
+    def __init__(self, hay, origin, tpl, mask, params):
+        super().__init__()
+        self.args = (hay, origin, tpl, mask, params)
+        self.stop_event = threading.Event()
+
+    def run(self):
+        try:
+            rep = vision.auto_find(*self.args, progress=lambda i, n, s, b: self.progress.emit(i, n, s, b),
+                                   stop_event=self.stop_event)
+            self.done.emit(rep)
+        except Exception as e:
+            self.done.emit(e)
+
+
+class AutoFindDialog(QDialog):
+    """Scans the screen for an image step, shows the best confidence climbing live while a glowing
+    box follows the current best spot, then lists every candidate and suggests a tolerance."""
+
+    def __init__(self, assets_dir: str, params: dict, parent=None):
+        super().__init__(parent)
+        self.assets_dir = assets_dir
+        self.p = dict(params)
+        self.threshold = vision.tolerance_to_threshold(self.p.get("tolerance", 20))
+        self.report = None
+        self.applied = None
+        self.summary = ""
+        self.worker = None
+        self.overlay = None
+        self.setWindowTitle("Auto-Find – " + self.p.get("template", ""))
+        self.setMinimumSize(680, 560)
+        v = QVBoxLayout(self)
+
+        head = QHBoxLayout()
+        self.thumb = QLabel()
+        self.thumb.setFixedSize(72, 72)
+        self.thumb.setAlignment(Qt.AlignCenter)
+        self.thumb.setStyleSheet("background:#0d1015; border:1px solid #2c333f; border-radius:6px;")
+        try:
+            bgr, mask = vision.template_cache.load(assets_dir, self.p["template"])
+            pm = template_preview(bgr, mask).scaled(68, 68, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.thumb.setPixmap(pm)
+        except Exception:
+            pass
+        head.addWidget(self.thumb)
+        hv = QVBoxLayout()
+        self.big = QLabel("Scanning…")
+        self.big.setStyleSheet("font-size: 20pt; font-weight: 700;")
+        self.status = QLabel("Taking a screenshot…")
+        self.status.setObjectName("Hint")
+        hv.addWidget(self.big)
+        hv.addWidget(self.status)
+        head.addLayout(hv, 1)
+        v.addLayout(head)
+
+        self.meter = QProgressBar()
+        self.meter.setRange(0, 1000)
+        self.meter.setTextVisible(False)
+        self.meter.setFixedHeight(16)
+        v.addWidget(self.meter)
+        self.need = QLabel(f"Current setting needs ≥ {self.threshold * 100:.0f}% confidence "
+                           f"(tolerance {self.p.get('tolerance', 20)}%)")
+        self.need.setObjectName("Hint")
+        v.addWidget(self.need)
+        self.scan_bar = QProgressBar()
+        self.scan_bar.setFixedHeight(8)
+        self.scan_bar.setTextVisible(False)
+        v.addWidget(self.scan_bar)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["#", "Confidence", "Scale", "Position (x, y, w×h)", "Result"])
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.table.setMinimumHeight(170)
+        self.table.itemSelectionChanged.connect(self._show_selected)
+        v.addWidget(QLabel("Candidates (click one to highlight it on screen):"))
+        v.addWidget(self.table)
+
+        self.verdict = QLabel("")
+        self.verdict.setWordWrap(True)
+        self.verdict.setTextFormat(Qt.RichText)
+        v.addWidget(self.verdict)
+
+        row = QHBoxLayout()
+        self.b_again = QPushButton("Scan again")
+        self.b_again.clicked.connect(self.start_scan)
+        self.b_apply = QPushButton("Apply suggested tolerance")
+        self.b_apply.setObjectName("Primary")
+        self.b_apply.clicked.connect(lambda: self._apply(False))
+        self.b_narrow = QPushButton("Apply + lock scale")
+        self.b_narrow.setToolTip("Also narrow the scale range to the found size ±0.10x (much faster searches)")
+        self.b_narrow.clicked.connect(lambda: self._apply(True))
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        for b in (self.b_again, self.b_apply, self.b_narrow):
+            b.setEnabled(False)
+            row.addWidget(b)
+        row.addStretch(1)
+        row.addWidget(close)
+        v.addLayout(row)
+
+    # ---- scanning -------------------------------------------------------------
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self.worker is None and self.report is None:
+            QTimer.singleShot(80, self.start_scan)
+
+    def start_scan(self):
+        if self.worker is not None:
+            return
+        for b in (self.b_again, self.b_apply, self.b_narrow):
+            b.setEnabled(False)
+        self.table.setRowCount(0)
+        self.verdict.setText("")
+        self.big.setText("Scanning…")
+        self.big.setStyleSheet("font-size: 20pt; font-weight: 700;")
+        self.meter.setValue(0)
+        try:
+            tpl, mask = vision.template_cache.load(self.assets_dir, self.p["template"])
+            rect = vision.resolve_region(self.p)
+            with hidden_windows():
+                hay = vision.grab(rect)
+        except Exception as e:
+            self._error(str(e))
+            return
+        if hay.size == 0:
+            self._error("Search region is empty")
+            return
+        self.status.setText(f"Searching {rect[2]}×{rect[3]} px at "
+                            f"{float(self.p.get('scale_min', 1)):.2f}–{float(self.p.get('scale_max', 1)):.2f}x…")
+        self.worker = AutoFindWorker(hay, (rect[0], rect[1]), tpl, mask, self.p)
+        self.worker.progress.connect(self._progress)
+        self.worker.done.connect(self._done)
+        self.worker.start()
+
+    def _highlight(self, cand, color, text):
+        if cand is None:
+            return
+        if self.overlay is None:
+            self.overlay = HighlightOverlay(cand.rect, self.p.get("shape", "rect"), text, color, duration_ms=0)
+            self.overlay.show()
+        else:
+            self.overlay._dur = 0
+            self.overlay.retarget(cand.rect, text, color)
+            self.overlay.show()
+
+    def _set_meter(self, conf, color):
+        self.meter.setValue(int(conf * 1000))
+        self.meter.setStyleSheet(f"QProgressBar {{ background:#11141a; border:1px solid #2c333f; border-radius:4px; }}"
+                                 f"QProgressBar::chunk {{ background:{color}; border-radius:3px; }}")
+        self.big.setText(f"{conf * 100:.1f}%")
+        self.big.setStyleSheet(f"font-size: 20pt; font-weight: 700; color:{color};")
+
+    def _progress(self, i, n, scale, best):
+        self.scan_bar.setRange(0, n)
+        self.scan_bar.setValue(i)
+        if best is None:
+            self.status.setText(f"Scale {scale:.2f}x  ({i}/{n})")
+            return
+        color = conf_color(best.confidence, self.threshold)
+        self._set_meter(best.confidence, color)
+        self.status.setText(f"Scale {scale:.2f}x  ({i}/{n}) – best so far at ({best.x}, {best.y}) "
+                            f"@ {best.scale:.2f}x")
+        self._highlight(best, color, f"{best.confidence * 100:.1f}% @ {best.scale:.2f}x")
+
+    def _error(self, msg):
+        self.big.setText("Error")
+        self.status.setText(msg)
+        self.b_again.setEnabled(True)
+
+    def _done(self, rep):
+        self.worker.wait()
+        self.worker = None
+        self.b_again.setEnabled(True)
+        if isinstance(rep, Exception):
+            self._error(str(rep))
+            return
+        self.report = rep
+        self.status.setText(f"Scan finished in {rep.elapsed_ms:.0f} ms – {len(rep.candidates)} distinct spots ranked")
+        self.table.setRowCount(len(rep.candidates))
+        for r, c in enumerate(rep.candidates):
+            ok = c.confidence >= self.threshold and c.color_ok
+            vals = [str(r + 1), f"{c.confidence * 100:.1f}%", f"{c.scale:.2f}x", f"({c.x}, {c.y}, {c.w}×{c.h})",
+                    ("MATCH" if ok else "below threshold" if c.color_ok else "colour differs")]
+            for col, t in enumerate(vals):
+                it = QTableWidgetItem(t)
+                if col in (1, 4):
+                    it.setForeground(QColor(conf_color(c.confidence, self.threshold) if c.color_ok else "#ff5c5c"))
+                self.table.setItem(r, col, it)
+        self.table.resizeColumnsToContents()
+        best = rep.best
+        if best is None:
+            self.big.setText("No match")
+            self.verdict.setObjectName("ErrorPanel")
+            self.verdict.setText(rep.message)
+        else:
+            color = conf_color(best.confidence, self.threshold)
+            self._set_meter(best.confidence, color)
+            icon = {"great": "✔", "ok": "✔", "ambiguous": "⚠", "weak": "✖"}.get(rep.verdict, "")
+            now = "would be FOUND" if best.confidence >= self.threshold and best.color_ok else "would NOT be found"
+            text = f"<b>{icon} {html_escape(rep.message)}</b><br>With the current tolerance the target {now}."
+            if rep.verdict in ("great", "ok", "ambiguous"):
+                text += (f"<br>Suggested tolerance: <b>{rep.suggested_tolerance}%</b> "
+                         f"(needs ≥ {100 - rep.suggested_tolerance}% confidence).")
+                self.b_apply.setEnabled(True)
+                self.b_narrow.setEnabled(True)
+            else:
+                text += (f"<br>It would need about {rep.suggested_tolerance}% tolerance to match – too loose "
+                         "to be reliable, so nothing is suggested.")
+            self.verdict.setObjectName("OkPanel" if rep.verdict in ("great", "ok") else "ErrorPanel")
+            self.verdict.setText(text)
+            self._highlight(best, color, f"BEST {best.confidence * 100:.1f}% @ {best.scale:.2f}x")
+            if self.overlay:
+                self.overlay.finish(6000)
+                self.overlay = None
+            self.table.blockSignals(True)
+            self.table.selectRow(0)
+            self.table.blockSignals(False)
+        self.verdict.style().unpolish(self.verdict)
+        self.verdict.style().polish(self.verdict)
+
+    def _show_selected(self):
+        if not self.report:
+            return
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return
+        c = self.report.candidates[rows[0].row()]
+        color = conf_color(c.confidence, self.threshold) if c.color_ok else "#ff5c5c"
+        ov = HighlightOverlay(c.rect, self.p.get("shape", "rect"),
+                              f"#{rows[0].row() + 1}  {c.confidence * 100:.1f}% @ {c.scale:.2f}x", color, 2500)
+        ov.show()
+
+    def _apply(self, lock_scale):
+        rep = self.report
+        if not rep or not rep.best:
+            return
+        a = {"tolerance": int(rep.suggested_tolerance), "scale_min": float(self.p.get("scale_min", 1)),
+             "scale_max": float(self.p.get("scale_max", 1))}
+        if lock_scale:
+            a["scale_min"] = round(max(0.1, rep.best.scale - 0.1), 2)
+            a["scale_max"] = round(rep.best.scale + 0.1, 2)
+        self.applied = a
+        self.summary = (f"Auto-Find: best {rep.best.confidence * 100:.1f}% @ {rep.best.scale:.2f}x → "
+                        f"tolerance {a['tolerance']}%" + (f", scale {a['scale_min']:.2f}–{a['scale_max']:.2f}x"
+                                                          if lock_scale else ""))
+        self.accept()
+
+    def done(self, r):
+        if self.worker is not None:
+            self.worker.stop_event.set()
+            self.worker.wait(3000)
+            self.worker = None
+        if self.overlay is not None:
+            self.overlay.finish(300)
+            self.overlay = None
+        super().done(r)
+
+
+def html_escape(t: str) -> str:
+    import html
+    return html.escape(t)
 
 
 class IfTextEditor(Editor):

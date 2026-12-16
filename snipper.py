@@ -504,17 +504,9 @@ class HighlightOverlay(QWidget):
         self.shape = shape
         self.text = text
         self.color = QColor(color)
-        mapper = ScreenMapper()
-        x, y, w, h = rect_phys
-        tl = mapper.physical_to_global(x, y)
-        br = mapper.physical_to_global(x + w, y + h)
         self.pad = 14
-        gap = 4   # draw the glow just OUTSIDE the matched area
-        self.box = QRectF(self.pad - gap, self.pad - gap, max(4.0, br.x() - tl.x()) + 2 * gap,
-                          max(4.0, br.y() - tl.y()) + 2 * gap)
-        label_h = 26 if text else 0
-        self.setGeometry(QRect(int(tl.x()) - self.pad, int(tl.y()) - self.pad,
-                               int(self.box.width()) + 2 * self.pad + 220, int(self.box.height()) + 2 * self.pad + label_h))
+        self._mapper = ScreenMapper()
+        self._place(rect_phys)
         self._t0 = time.perf_counter()
         self._dur = duration_ms
         self._timer = QTimer(self)
@@ -522,8 +514,34 @@ class HighlightOverlay(QWidget):
         self._timer.start(30)
         HighlightOverlay._alive.append(self)
 
+    def _place(self, rect_phys):
+        x, y, w, h = rect_phys
+        tl = self._mapper.physical_to_global(x, y)
+        br = self._mapper.physical_to_global(x + w, y + h)
+        gap = 4   # draw the glow just OUTSIDE the matched area
+        self.box = QRectF(self.pad - gap, self.pad - gap, max(4.0, br.x() - tl.x()) + 2 * gap,
+                          max(4.0, br.y() - tl.y()) + 2 * gap)
+        label_h = 26 if self.text else 0
+        self.setGeometry(QRect(int(tl.x()) - self.pad, int(tl.y()) - self.pad,
+                               int(self.box.width()) + 2 * self.pad + 260,
+                               int(self.box.height()) + 2 * self.pad + label_h))
+
+    def retarget(self, rect_phys, text=None, color=None):
+        """Move a persistent (duration 0) highlight to a new spot, e.g. during Auto-Find."""
+        if text is not None:
+            self.text = text
+        if color is not None:
+            self.color = QColor(color)
+        self._place(rect_phys)
+        self.update()
+
+    def finish(self, after_ms=2500):
+        """Turn a persistent highlight into one that fades out after `after_ms`."""
+        self._t0 = time.perf_counter()
+        self._dur = after_ms
+
     def _tick(self):
-        if (time.perf_counter() - self._t0) * 1000 > self._dur:
+        if self._dur > 0 and (time.perf_counter() - self._t0) * 1000 > self._dur:
             self._timer.stop()
             self.close()
             if self in HighlightOverlay._alive:
@@ -545,9 +563,13 @@ class HighlightOverlay(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        t = (time.perf_counter() - self._t0) * 1000 / self._dur
-        fade = 1.0 if t < 0.7 else max(0.0, 1 - (t - 0.7) / 0.3)
-        pulse = 0.5 + 0.5 * np.sin(t * 18)
+        ms = (time.perf_counter() - self._t0) * 1000
+        if self._dur > 0:
+            t = ms / self._dur
+            fade = 1.0 if t < 0.7 else max(0.0, 1 - (t - 0.7) / 0.3)
+        else:
+            fade = 1.0
+        pulse = 0.5 + 0.5 * np.sin(ms / 1000 * 9)
         r = self.box
         path = QPainterPath()
         if self.shape == "ellipse":

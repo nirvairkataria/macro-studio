@@ -29,7 +29,7 @@ from recorder import Recorder
 from settings import HOTKEY_LABELS, Settings
 from snipper import ScreenMapper, exclude_from_capture, flash_match
 from theme import ACCENT, BORDER, GREEN, MUTED, RED, YELLOW, step_icon, tool_icon
-from ui_dialogs import SettingsDialog, StepDialog
+from ui_dialogs import AutoFindDialog, SettingsDialog, StepDialog
 
 MIME = "application/x-macrostudio-rows"
 CLIP_MIME = "application/x-macrostudio-steps"
@@ -1150,6 +1150,8 @@ class MainWindow(QMainWindow):
             m.addSeparator()
             m.addAction(tool_icon("play", 18), "Run from here", lambda: self.play(r))
             m.addAction(tool_icon("test", 18), "Test this step", lambda: self.test_step(r))
+            if s.type in IMAGE_TYPES and s.params.get("template"):
+                m.addAction(tool_icon("pick", 18), "Auto-Find on screen…", lambda: self.auto_find_row(r))
             m.addSeparator()
         ins = m.addMenu("Insert")
         for label, icon, items in ALL_MENUS:
@@ -1408,6 +1410,21 @@ class MainWindow(QMainWindow):
     def test_step(self, row):
         if self.state == "idle":
             self._start_engine(test_index=row)
+
+    def auto_find_row(self, row):
+        if self.state != "idle" or not (0 <= row < len(self.macro.steps)):
+            return
+        step = self.macro.steps[row]
+        dlg = AutoFindDialog(self.macro.assets_dir, step.params, self)
+        if dlg.exec() and dlg.applied:
+            self.push_undo()
+            step.params.update(dlg.applied)
+            self.model_changed(select=[row])
+            self.log_message("ok", f"L{row + 1} {dlg.summary}")
+        elif dlg.report and dlg.report.best:
+            b = dlg.report.best
+            self.log_message("match", f"Auto-Find L{row + 1} {step.params.get('template')}: best "
+                                      f"{b.confidence * 100:.1f}% @ {b.scale:.2f}x at ({b.x}, {b.y}) – {dlg.report.verdict}")
 
     def toggle_pause(self):
         if self.engine and self.state in ("playing", "paused", "stepping"):

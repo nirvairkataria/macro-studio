@@ -67,6 +67,7 @@ QPushButton:pressed {{ background: #23476e; }}
 QPushButton:disabled {{ color: #5b6573; }}
 QPushButton#Primary {{ background: #1f6fc4; border-color: #2b82e0; color: white; font-weight: 600; }}
 QPushButton#Primary:hover {{ background: #2580e0; }}
+QPushButton#Primary:disabled {{ background: #1d2a3a; border-color: #2a3a50; color: #5b6573; }}
 QGroupBox {{ border: 1px solid {BORDER}; border-radius: 6px; margin-top: 14px; padding: 8px 8px 6px 8px; }}
 QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 4px; color: {MUTED}; font-weight: 600; }}
 QCheckBox::indicator, QRadioButton::indicator {{ width: 14px; height: 14px; border: 1px solid #56637a;
