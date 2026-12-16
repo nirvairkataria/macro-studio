@@ -507,7 +507,8 @@ class PlaybackEngine(QThread):
         except Exception as e:
             reason = f"Error: {e}"
             self.log.emit("error", f"{e}")
-            if not isinstance(e, (vision.VisionError, ExprError, RuntimeError)):
+            import windows
+            if not isinstance(e, (vision.VisionError, ExprError, RuntimeError, windows.WindowError)):
                 self.log.emit("error", traceback.format_exc(limit=3))
         finally:
             try:
@@ -713,6 +714,16 @@ class PlaybackEngine(QThread):
         elif t == T.RANDOM_WAIT:
             lo, hi = int(p.get("min", 0)), int(p.get("max", 0))
             self.sleep(random.randint(min(lo, hi), max(lo, hi)))
+        elif t == T.FOCUS_WINDOW:
+            import windows
+            name = str(p.get("window", "")).strip()
+            try:
+                ok = windows.focus(name)
+            except windows.WindowError as e:
+                raise RuntimeError(f"Line {i + 1}: {e}") from e
+            if not ok:
+                self.log.emit("warn", f"L{i + 1} Windows did not let \"{name}\" come to the front")
+            self.sleep(int(p.get("wait", 150) or 0))
         elif t == T.SET_VAR:
             name = str(p.get("name", "")).strip()
             val = evaluate(p.get("expr", ""), self.vars)

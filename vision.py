@@ -77,6 +77,12 @@ def resolve_region(p: dict) -> tuple[int, int, int, int]:
             raise VisionError(f"Monitor {idx} does not exist (found {len(mons) - 1})")
         m = mons[idx]
         return m["left"], m["top"], m["width"], m["height"]
+    if mode == "window":
+        import windows
+        try:
+            return clip_rect(list(windows.rect(str(p.get("region_window", "")).strip())))
+        except windows.WindowError as e:
+            raise VisionError(str(e)) from e
     if mode == "region":
         r = [int(v) for v in p.get("region", [0, 0, 0, 0])]
         if r[2] <= 0 or r[3] <= 0:
