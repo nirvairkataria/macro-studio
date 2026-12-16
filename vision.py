@@ -208,31 +208,48 @@ template_cache = _TemplateCache()
 @dataclass
 class MatchResult:
     found: bool = False
-    x: int = 0          # top-left, physical desktop coordinates
+    x: int = 0          # bounding box of the match, physical desktop coordinates
     y: int = 0
     w: int = 0
     h: int = 0
-    confidence: float = 0.0
+    confidence: float = 0.0      # final score = min(overall similarity, detail similarity)
     scale: float = 1.0
+    angle: float = 0.0
     elapsed_ms: float = 0.0
     shape: str = "rect"
     threshold: float = 0.8
     note: str = ""
+    overall: float = 0.0
+    detail: float | None = None
+    mode: str = "template"
+    center: tuple | None = None
+    matched: str = ""            # text mode: the words that matched
+    ocr_text: str = ""           # text mode: everything that was read
 
     @property
     def cx(self) -> int:
-        return int(self.x + self.w / 2)
+        return int(self.center[0]) if self.center else int(self.x + self.w / 2)
 
     @property
     def cy(self) -> int:
-        return int(self.y + self.h / 2)
+        return int(self.center[1]) if self.center else int(self.y + self.h / 2)
 
     def summary(self) -> str:
         state = "FOUND" if self.found else "not found"
+        if self.mode == "text":
+            s = state
+            if self.found:
+                s += f" {self.matched!r} at ({self.cx}, {self.cy})  OCR conf {self.overall * 100:.0f}%"
+            s += f"  [{self.elapsed_ms:.0f} ms]"
+            return s + (f"  {self.note}" if self.note else "")
         s = (f"{state}: conf {self.confidence * 100:.1f}% (need {self.threshold * 100:.0f}%) "
              f"scale {self.scale:.2f}x")
+        if abs(self.angle) >= 0.5:
+            s += f" rot {self.angle:+.0f}°"
+        if self.detail is not None and self.overall - self.confidence > 0.05:
+            s += f" [overall {self.overall * 100:.0f}% but details differ]"
         if self.found:
-            s += f" at ({self.x}, {self.y}, {self.w}x{self.h})"
+            s += f" at ({self.cx}, {self.cy})"
         s += f"  [{self.elapsed_ms:.0f} ms]"
         if self.note:
             s += f"  {self.note}"
@@ -256,12 +273,28 @@ def scale_list(smin: float, smax: float, step: float) -> list[float]:
     return sorted(scales, key=lambda s: abs(s - 1.0))
 
 
+def angle_list(limit: float, step: float) -> list[float]:
+    """Angles in [-limit, +limit] (degrees), 0 first then alternating outwards."""
+    limit = float(min(180.0, max(0.0, limit)))
+    if limit < 0.5:
+        return [0.0]
+    step = max(0.5, float(step))
+    n = int(np.ceil(limit / step))
+    out = [0.0]
+    for i in range(1, n + 1):
+        a = min(limit, i * step)
+        out += [a, -a]
+    if limit >= 180.0:      # +180 and -180 are the same orientation
+        out = [a for a in out if a != -180.0]
+    return list(dict.fromkeys(round(a, 2) for a in out))
+
+
 def _resize(img, w, h, nearest=False):
     if nearest:
         interp = cv2.INTER_NEAREST
     else:
         interp = cv2.INTER_AREA if w < img.shape[1] else cv2.INTER_LINEAR
-    return cv2.resize(img, (max(1, int(w)), max(1, int(h))), interpolation=interp)
+    return cv2.resize(img, (max(1, int(round(w))), max(1, int(round(h)))), interpolation=interp)
 
 
 def _conf_map(hay, tpl, mask, method):
@@ -297,91 +330,149 @@ def _mean_color(img, mask):
     return img[sel].mean(axis=0)
 
 
-def _sweep(hay, tpl, mask, scales, method, f, stop_event, keep=3):
-    """Match every scale on `hay` (already resized by f). Returns best `keep` (conf, loc, scale)."""
-    Hc, Wc = hay.shape[:2]
+def _variant(tpl, mask, s, angle, f=1.0):
+    """Template (+mask) scaled by s*f and rotated by `angle` degrees on an expanded canvas.
+    Pixels outside the rotated template are masked out, so the background never counts."""
     th, tw = tpl.shape[:2]
-    found = []
-    for s in scales:
-        if stop_event is not None and stop_event.is_set():
-            break
-        tws, ths = int(round(tw * s * f)), int(round(th * s * f))
-        if tws < 3 or ths < 3 or tws > Wc or ths > Hc:
-            continue
-        t2 = _resize(tpl, tws, ths) if (tws, ths) != (tw, th) else tpl
-        m2 = None
-        if mask is not None:
-            m2 = _resize(mask, tws, ths, nearest=True) if (tws, ths) != (tw, th) else mask
-            if not m2.any():
-                continue
-        conf, loc = _match(hay, t2, m2, method)
-        found.append((conf, loc, s))
-        if conf >= 0.995:
-            break   # essentially perfect - stop sweeping
-    found.sort(key=lambda r: -r[0])
-    return found[:keep]
+    w2, h2 = int(round(tw * s * f)), int(round(th * s * f))
+    if w2 < 3 or h2 < 3:
+        return None, None
+    t = _resize(tpl, w2, h2) if (w2, h2) != (tw, th) else tpl
+    m = (_resize(mask, w2, h2, nearest=True) if (w2, h2) != (tw, th) else mask) if mask is not None else None
+    if abs(angle) < 1e-6:
+        return t, m
+    if m is None:
+        m = np.full((h2, w2), 255, np.uint8)
+    rad = np.deg2rad(angle)
+    c, sn = abs(np.cos(rad)), abs(np.sin(rad))
+    nw, nh = int(np.ceil(h2 * sn + w2 * c)), int(np.ceil(h2 * c + w2 * sn))
+    M = cv2.getRotationMatrix2D((w2 / 2, h2 / 2), angle, 1.0)
+    M[0, 2] += nw / 2 - w2 / 2
+    M[1, 2] += nh / 2 - h2 / 2
+    t = cv2.warpAffine(t, M, (nw, nh), flags=cv2.INTER_LINEAR, borderValue=0)
+    m = cv2.warpAffine(m, M, (nw, nh), flags=cv2.INTER_NEAREST, borderValue=0)
+    if min(nw, nh) > 8:
+        m = cv2.erode(m, np.ones((3, 3), np.uint8))   # drop interpolated edge pixels
+    return t, m
 
 
-def match_template(hay: np.ndarray, tpl: np.ndarray, mask, scales: list[float], method="ccoeff",
-                   grayscale=False, fast=True, threshold=0.8, stop_event=None):
-    """
-    Multi-scale (optionally masked) template match.
-    Returns (confidence, (x, y), scale, (w, h)) in haystack pixel coordinates.
+def _similarity_H(tw, th, s, angle, cx, cy):
+    """3x3 transform mapping template pixels -> screen pixels (scale, rotation, centre)."""
+    M = cv2.getRotationMatrix2D((tw / 2, th / 2), angle, s)
+    M[0, 2] += cx - tw / 2
+    M[1, 2] += cy - th / 2
+    return np.vstack([M, [0, 0, 1]])
 
-    fast=True: coarse pass in grayscale on a down-scaled screenshot (pyramid level
-    chosen so the smallest template stays >= ~18 px), keep the 3 best candidates,
-    then refine each one at full resolution / full colour in a small ROI.
-    """
-    def prep(img):
-        return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
 
-    hay_m = prep(hay) if grayscale else hay
-    tpl_m = prep(tpl) if grayscale else tpl
-    H, W = hay_m.shape[:2]
-    th, tw = tpl_m.shape[:2]
-    if not fast or len(scales) == 1 and H * W < 400_000:
-        best = _sweep(hay_m, tpl_m, mask, scales, method, 1.0, stop_event, keep=1)
-        if not best:
-            return (-1.0, (0, 0), 1.0, (tw, th))
-        c, loc, s = best[0]
-        return (c, loc, s, (int(round(tw * s)), int(round(th * s))))
+# --------------------------------------------------------------------------- #
+#  Verification: straighten the candidate back into the template frame and
+#  score it (a) overall and (b) in detail, so look-alikes are rejected.
+# --------------------------------------------------------------------------- #
+def _gray(img):
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
 
-    smallest = min(th, tw) * min(scales)
-    f = float(min(1.0, max(0.25, 18.0 / max(smallest, 1e-6))))
-    if H * W * f * f < 150_000:
-        f = min(1.0, float(np.sqrt(150_000 / (H * W))))   # don't shrink tiny regions further
-    hay_c = prep(hay)
-    tpl_c = prep(tpl)
-    if f < 1.0:
-        hay_c = _resize(hay_c, W * f, H * f)
-    cands = _sweep(hay_c, tpl_c, mask, scales, method, f, stop_event, keep=3)
-    if not cands:
-        return (-1.0, (0, 0), 1.0, (tw, th))
 
-    step = abs(scales[1] - scales[0]) if len(scales) > 1 else 0.05
-    step = step or 0.05
-    lo, hi = min(scales) - 1e-6, max(scales) + 1e-6
-    best = (-1.0, (0, 0), cands[0][2], (tw, th))
-    for _c, loc, s0 in cands:
-        x0, y0 = int(loc[0] / f), int(loc[1] / f)
-        for s in sorted({s for s in (s0 - step / 2, s0, s0 + step / 2) if lo <= s <= hi}):
-            tws, ths = int(round(tw * s)), int(round(th * s))
-            margin = int(max(6, 2.5 / f + 0.08 * max(tws, ths)))
-            rx0, ry0 = max(0, x0 - margin), max(0, y0 - margin)
-            rx1, ry1 = min(W, x0 + tws + margin), min(H, y0 + ths + margin)
-            roi = hay_m[ry0:ry1, rx0:rx1]
-            if tws < 3 or ths < 3 or tws > roi.shape[1] or ths > roi.shape[0]:
-                continue
-            t2 = _resize(tpl_m, tws, ths) if (tws, ths) != (tw, th) else tpl_m
-            m2 = _resize(mask, tws, ths, nearest=True) if mask is not None and (tws, ths) != (tw, th) else mask
-            if m2 is not None and not m2.any():
-                continue
-            conf, l2 = _match(roi, t2, m2, method)
-            if conf > best[0]:
-                best = (conf, (l2[0] + rx0, l2[1] + ry0), s, (tws, ths))
-        if best[0] >= 0.995:
-            break
-    return best
+def detail_score(patch_gray, tpl_gray, mask) -> float | None:
+    """1 = every local area matches, 0 (or less) = some area differs as much as the template's contrast.
+    Gain/offset are fitted first (lighting changes are ignored); both images are lightly smoothed so
+    resampling from scaling/rotation doesn't count, while different glyphs/details still do."""
+    th, tw = tpl_gray.shape[:2]
+    m = (mask > 0).astype(np.float32) if mask is not None else np.ones((th, tw), np.float32)
+    if min(th, tw) >= 16:
+        m = cv2.erode(m, np.ones((3, 3), np.uint8))
+    sel = m > 0
+    if sel.sum() < 30:
+        return None
+    sigma = 1.0 if min(th, tw) >= 24 else 0.7
+    g_t = cv2.GaussianBlur(tpl_gray.astype(np.float32), (0, 0), sigma)
+    g_p = cv2.GaussianBlur(patch_gray.astype(np.float32), (0, 0), sigma)
+    contrast = float(g_t[sel].std())
+    if contrast < 6.0:
+        return None          # flat template: nothing to compare in detail
+    A = np.vstack([g_p[sel], np.ones(int(sel.sum()), np.float32)]).T
+    coef, *_ = np.linalg.lstsq(A, g_t[sel], rcond=None)
+    if coef[0] <= 0:
+        return 0.0           # inverted contrast is not a match
+    r = np.abs(g_p * coef[0] + coef[1] - g_t) * m
+    k = int(np.clip(round(min(th, tw) * 0.14), 5, 25))
+    num = cv2.boxFilter(r, -1, (k, k), normalize=False)
+    den = cv2.boxFilter(m, -1, (k, k), normalize=False)
+    local = num / np.maximum(den, 1.0)
+    local[den < 0.6 * k * k] = 0.0
+    return float(np.clip(1.0 - local.max() / contrast, -1.0, 1.0))
+
+
+def polish(hay, H, tpl, mask, perspective=False):
+    """Sub-pixel alignment (ECC) of a candidate transform. The coarse search lands within a pixel or
+    a few percent of scale; the detail check needs the two images on top of each other.
+    Returns the polished 3x3 transform, or the original one if ECC fails or wanders off."""
+    th, tw = tpl.shape[:2]
+    if min(th, tw) < 8:
+        return H
+    rect = np.float32([[0, 0], [tw, 0], [tw, th], [0, th]])[None]
+    corners = cv2.perspectiveTransform(rect, H)[0]
+    pad = 4 + int(0.1 * max(tw, th))
+    x0, y0 = np.floor(corners.min(axis=0)).astype(int) - pad
+    x1, y1 = np.ceil(corners.max(axis=0)).astype(int) + pad
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(hay.shape[1], x1), min(hay.shape[0], y1)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return H
+    roi = _gray(hay[y0:y1, x0:x1]).astype(np.float32)
+    shift = np.array([[1, 0, -x0], [0, 1, -y0], [0, 0, 1]], np.float64)
+    W = shift @ H
+    W /= W[2, 2]
+    persp = perspective or abs(H[2, 0]) > 1e-9 or abs(H[2, 1]) > 1e-9
+    motion = cv2.MOTION_HOMOGRAPHY if persp else cv2.MOTION_AFFINE
+    warp = W.astype(np.float32) if persp else W[:2].astype(np.float32)
+    tg = _gray(tpl).astype(np.float32)
+    crit = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 50, 1e-4)
+    try:
+        if mask is not None and hasattr(cv2, "findTransformECCWithMask"):
+            tm = cv2.erode(mask, np.ones((3, 3), np.uint8)) if min(th, tw) >= 16 else mask
+            _, warp = cv2.findTransformECCWithMask(tg, roi, tm, np.full(roi.shape, 255, np.uint8),
+                                                   warp, motion, crit, 3)
+        else:
+            _, warp = cv2.findTransformECC(tg, roi, warp, motion, crit, None, 3)
+    except cv2.error:
+        return H
+    W2 = warp.astype(np.float64) if persp else np.vstack([warp.astype(np.float64), [0, 0, 1]])
+    H2 = np.linalg.inv(shift) @ W2
+    moved = np.abs(cv2.perspectiveTransform(rect, H2)[0] - corners).max()
+    limit = 0.35 if perspective else 0.12
+    if not np.isfinite(moved) or moved > 3 + limit * max(tw, th) * np.sqrt(abs(np.linalg.det(H[:2, :2]))):
+        return H
+    return H2
+
+
+def verify(hay, H, tpl, mask, p) -> dict:
+    """Score the screen area that H (template->screen) points at."""
+    th, tw = tpl.shape[:2]
+    flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+    if abs(H[2, 0]) < 1e-12 and abs(H[2, 1]) < 1e-12:
+        patch = cv2.warpAffine(hay, H[:2], (tw, th), flags=flags, borderValue=0)
+        valid = cv2.warpAffine(np.full(hay.shape[:2], 255, np.uint8), H[:2], (tw, th),
+                               flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderValue=0)
+    else:
+        patch = cv2.warpPerspective(hay, H, (tw, th), flags=flags, borderValue=0)
+        valid = cv2.warpPerspective(np.full(hay.shape[:2], 255, np.uint8), H, (tw, th),
+                                    flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderValue=0)
+    m = valid if mask is None else cv2.bitwise_and(mask, valid)
+    total = (th * tw) if mask is None else int((mask > 0).sum())
+    if int((m > 0).sum()) < 0.7 * max(1, total):
+        return {"overall": 0.0, "detail": None, "final": 0.0, "color_ok": False}   # mostly off-screen
+    gray = bool(p.get("grayscale"))
+    a, b = (_gray(patch), _gray(tpl)) if gray else (patch, tpl)
+    mm = None if (m > 0).all() else m
+    overall, _ = _match(a, b, mm, p.get("method", "ccoeff"))
+    det = detail_score(_gray(patch), _gray(tpl), m) if p.get("detail_check", True) else None
+    # detail 1 -> no penalty; a look-alike with a different glyph (detail ~0.5) lands well below 80%
+    final = overall if det is None else max(0.0, min(overall, 1.0 - 0.65 * (1.0 - det)))
+    color_ok = True
+    if p.get("color_check") and patch.ndim == 3:
+        limit = max(8.0, 255.0 * float(p.get("tolerance", 20)) / 100.0 * 0.6)
+        color_ok = float(np.abs(_mean_color(patch, m) - _mean_color(tpl, m)).max()) <= limit
+    return {"overall": float(overall), "detail": det, "final": float(final), "color_ok": color_ok}
 
 
 def color_check(hay, x, y, w, h, tpl, mask, tolerance):
@@ -396,57 +487,28 @@ def color_check(hay, x, y, w, h, tpl, mask, tolerance):
     return diff <= limit, diff, limit
 
 
-def find_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=None) -> MatchResult:
-    """High level image search for IF IMAGE / FIND IMAGE step params."""
-    t0 = time.perf_counter()
-    tpl_name = p.get("template", "")
-    if not tpl_name:
-        raise VisionError("No template image set")
-    tpl, mask = template_cache.load(assets_dir, tpl_name)
-    rx, ry, rw, rh = resolve_region(p)
-    hay = screenshot if screenshot is not None else grab((rx, ry, rw, rh))
-    threshold = tolerance_to_threshold(p.get("tolerance", 20))
-    scales = scale_list(p.get("scale_min", 1), p.get("scale_max", 1), p.get("scale_step", 0.05))
-    conf, (x, y), scale, (w, h) = match_template(
-        hay, tpl, mask, scales, p.get("method", "ccoeff"), bool(p.get("grayscale")), fast, threshold, stop_event)
-    res = MatchResult(found=conf >= threshold, x=rx + int(x), y=ry + int(y), w=int(w), h=int(h),
-                      confidence=max(0.0, conf), scale=scale, shape=p.get("shape", "rect"), threshold=threshold)
-    if res.found and p.get("color_check") and w > 0 and h > 0:
-        ok, diff, limit = color_check(hay, int(x), int(y), int(w), int(h), tpl, mask, p.get("tolerance", 20))
-        if not ok:
-            res.found = False
-            res.note = f"(colour check failed: Δ{diff:.0f} > {limit:.0f})"
-    res.elapsed_ms = (time.perf_counter() - t0) * 1000
-    return res
-
-
 # --------------------------------------------------------------------------- #
-#  Auto-find: scan everything, rank candidates, suggest a tolerance
+#  Candidates
 # --------------------------------------------------------------------------- #
 @dataclass
 class Candidate:
-    x: int
+    x: int                  # bounding box (absolute coordinates)
     y: int
     w: int
     h: int
-    confidence: float
+    confidence: float       # final verified score
     scale: float
     color_ok: bool = True
+    angle: float = 0.0
+    overall: float = 0.0
+    detail: float | None = None
+    cx: float = 0.0
+    cy: float = 0.0
+    H: object = None        # template -> haystack transform (haystack coordinates)
 
     @property
     def rect(self):
         return self.x, self.y, self.w, self.h
-
-
-@dataclass
-class AutoFindReport:
-    candidates: list            # best first, distinct locations
-    best: Candidate | None
-    runner_up: Candidate | None
-    suggested_tolerance: int | None
-    verdict: str                # "great" | "ok" | "ambiguous" | "weak" | "none"
-    message: str
-    elapsed_ms: float = 0.0
 
 
 def _peaks(conf, k, w, h):
@@ -468,6 +530,318 @@ def _same_place(a, b) -> bool:
     return abs(ax - bx) < 0.5 * max(a[2], b[2]) and abs(ay - by) < 0.5 * max(a[3], b[3])
 
 
+def _candidate_from_H(hay, H, tpl, mask, p, origin, s, angle) -> Candidate:
+    th, tw = tpl.shape[:2]
+    v = verify(hay, H, tpl, mask, p)
+    if v["final"] > 0.3:
+        H2 = polish(hay, H, tpl, mask)
+        if H2 is not H:
+            v2 = verify(hay, H2, tpl, mask, p)
+            if v2["final"] > v["final"]:
+                H, v = H2, v2
+                lin = H[:2, :2]
+                s = float(np.sqrt(abs(np.linalg.det(lin))))
+                angle = float(np.degrees(np.arctan2(-lin[1, 0], lin[0, 0])))
+    corners = cv2.perspectiveTransform(np.float32([[0, 0], [tw, 0], [tw, th], [0, th]])[None], H)[0]
+    x0, y0 = corners.min(axis=0)
+    x1, y1 = corners.max(axis=0)
+    c = cv2.perspectiveTransform(np.float32([[[tw / 2, th / 2]]]), H)[0, 0]
+    ox, oy = origin
+    return Candidate(int(round(x0)) + ox, int(round(y0)) + oy, int(round(x1 - x0)), int(round(y1 - y0)),
+                     v["final"], round(float(s), 3), v["color_ok"], round(float(angle), 1), v["overall"],
+                     v["detail"], float(c[0]) + ox, float(c[1]) + oy, H)
+
+
+def _rank(cands: list, k: int) -> list:
+    cands = sorted(cands, key=lambda c: (c.color_ok, c.confidence), reverse=True)
+    out = []
+    for c in cands:
+        if not any(_same_place(c.rect, d.rect) for d in out):
+            out.append(c)
+        if len(out) >= k:
+            break
+    return out
+
+
+_pools: dict = {}
+
+
+def _pool(n):
+    from concurrent.futures import ThreadPoolExecutor
+    if n not in _pools:
+        _pools[n] = ThreadPoolExecutor(max_workers=n, thread_name_prefix="match")
+    return _pools[n]
+
+
+def _template_search(hay, origin, tpl, mask, p, fast=True, stop_event=None, progress=None, k=4,
+                     exhaustive=False):
+    method = p.get("method", "ccoeff")
+    gray = bool(p.get("grayscale"))
+    threshold = tolerance_to_threshold(p.get("tolerance", 20))
+    scales = sorted(scale_list(p.get("scale_min", 1), p.get("scale_max", 1), p.get("scale_step", 0.05)))
+    sstep = abs(scales[1] - scales[0]) if len(scales) > 1 else 0.05
+    H_, W_ = hay.shape[:2]
+    th, tw = tpl.shape[:2]
+    smallest = min(th, tw) * min(scales)
+    if fast:
+        f = float(min(1.0, max(0.2, (15.0 if float(p.get("rotation", 0) or 0) > 30 else 18.0) / max(smallest, 1e-6))))
+        if H_ * W_ * f * f < 150_000:
+            f = min(1.0, float(np.sqrt(150_000 / max(1, H_ * W_))))
+        hay_c, tpl_c = _gray(hay), _gray(tpl)
+    else:
+        f = 1.0
+        hay_c, tpl_c = (_gray(hay), _gray(tpl)) if gray else (hay, tpl)
+    if f < 1.0:
+        hay_c = _resize(hay_c, W_ * f, H_ * f)
+    hay_m, tpl_m = (_gray(hay), _gray(tpl)) if gray else (hay, tpl)
+
+    # angle steps: coarse step moves the template's rim ~1.5 px at coarse resolution
+    rot = float(p.get("rotation", 0) or 0)
+    radius = 0.5 * np.hypot(tw, th) * float(np.median(scales))
+    astep_c = float(np.clip(np.degrees(2.0 / max(radius * f, 1.0)), 2.0, 30.0))
+    astep_f = float(np.clip(np.degrees(0.8 / max(radius, 1.0)), 0.5, astep_c / 2))
+    angles = angle_list(rot, astep_c)
+    if len(angles) > 1:
+        # with rotation the search grid multiplies: coarse scale steps only need to move the
+        # template's size ~1.5 px at coarse resolution (the refine pass looks in between)
+        need = 1.5 / max(min(th, tw) * f, 1.0)
+        if need > sstep * 1.4:
+            n = max(1, int(round((scales[-1] - scales[0]) / need)))
+            scales = sorted({round(scales[0] + i * (scales[-1] - scales[0]) / n, 4) for i in range(n + 1)})
+            sstep = abs(scales[1] - scales[0]) if len(scales) > 1 else sstep
+    combos = [(s, a) for a in angles for s in scales]
+
+    def refine(x_c, y_c, w_c, h_c, s0, a0):
+        """Full-res, fine scale/angle search around a coarse hit; returns verified Candidate."""
+        cx, cy = (x_c + w_c / 2) / f, (y_c + h_c / 2) / f
+        best = None
+        ss = sorted({s for s in (s0 - sstep / 2, s0, s0 + sstep / 2) if s > 0})
+        if len(angles) > 1:
+            n = max(1, int(round(astep_c / 2 / astep_f)))
+            aa = sorted({round(a0 + i * astep_f, 2) for i in range(-n, n + 1)})
+            aa = [a for a in aa if abs(a) <= rot + 1e-6] or [a0]
+        else:
+            aa = [0.0]
+        for s in ss:
+            for a in aa:
+                t2, m2 = _variant(tpl_m, mask, s, a)
+                if t2 is None or (m2 is not None and not m2.any()):
+                    continue
+                vh, vw = t2.shape[:2]
+                margin = int(max(6, 2.5 / f + 0.08 * max(vw, vh)))
+                rx0, ry0 = max(0, int(cx - vw / 2) - margin), max(0, int(cy - vh / 2) - margin)
+                rx1, ry1 = min(W_, int(cx + vw / 2) + margin), min(H_, int(cy + vh / 2) + margin)
+                roi = hay_m[ry0:ry1, rx0:rx1]
+                if vw > roi.shape[1] or vh > roi.shape[0]:
+                    continue
+                conf, (lx, ly) = _match(roi, t2, m2, method)
+                if best is None or conf > best[0]:
+                    best = (conf, rx0 + lx + vw / 2, ry0 + ly + vh / 2, s, a)
+        if best is None:
+            return None
+        _, ccx, ccy, s, a = best
+        return _candidate_from_H(hay, _similarity_H(tw, th, s, a, ccx, ccy), tpl, mask, p, origin, s, a)
+
+    def coarse(combo):
+        s, a = combo
+        t2, m2 = _variant(tpl_c, mask, s, a, f)
+        if t2 is None or t2.shape[1] > hay_c.shape[1] or t2.shape[0] > hay_c.shape[0] \
+                or (m2 is not None and not m2.any()):
+            return []
+        vh, vw = t2.shape[:2]
+        return [(conf, x, y, vw, vh, s, a) for conf, (x, y) in _peaks(_conf_map(hay_c, t2, m2, method), 3, vw, vh)]
+
+    raw = []
+    live_best, live_coarse = None, -1.0
+    stop_early = False
+    # matchTemplate releases the GIL: big grids (rotation) run on all cores, in small batches so
+    # progress, early exit and Stop stay responsive
+    workers = min(8, os.cpu_count() or 1) if len(combos) > 24 else 1
+    pool = _pool(workers) if workers > 1 else None
+    i = 0
+    while i < len(combos) and not stop_early:
+        if stop_event is not None and stop_event.is_set():
+            break
+        batch = combos[i:i + max(1, workers * 2)]
+        results = list(pool.map(coarse, batch)) if pool else [coarse(c) for c in batch]
+        for (s, a), peaks in zip(batch, results):
+            i += 1
+            for conf, x, y, vw, vh, _, _ in peaks:
+                raw.append((conf, x, y, vw, vh, s, a))
+                if conf > live_coarse + 0.005 and not stop_early:
+                    live_coarse = conf
+                    cand = refine(x, y, vw, vh, s, a)
+                    if cand and (live_best is None or cand.confidence > live_best.confidence):
+                        live_best = cand
+                    if not exhaustive and cand and cand.confidence >= max(threshold, 0.97) and cand.color_ok:
+                        stop_early = True
+            if progress:
+                label = f"{s:.2f}x" + (f" · {a:+.0f}°" if len(angles) > 1 else "")
+                progress(i, len(combos), label, live_best)
+            if stop_early:
+                break
+
+    raw.sort(key=lambda r: -r[0])
+    picked = []
+    for r in raw:
+        rect = (r[1] / f, r[2] / f, r[3] / f, r[4] / f)
+        if not any(_same_place(rect, (q[1] / f, q[2] / f, q[3] / f, q[4] / f)) for q in picked):
+            picked.append(r)
+        if len(picked) >= max(k, 4):
+            break
+    cands = [live_best] if live_best else []
+    for r in picked:
+        c = refine(*r[1:])
+        if c:
+            cands.append(c)
+    return _rank(cands, k)
+
+
+def _sane_quad(H, ref_corners, tw, th, s) -> bool:
+    """A perspective fit is believable if it stays a convex quad close to the similarity fit
+    with no side squashed or stretched beyond ~2x."""
+    q = cv2.perspectiveTransform(np.float32([[0, 0], [tw, 0], [tw, th], [0, th]])[None], H)[0]
+    if not np.all(np.isfinite(q)) or not cv2.isContourConvex(q.astype(np.float32)):
+        return False
+    sides = np.linalg.norm(np.roll(q, -1, axis=0) - q, axis=1) / (np.array([tw, th, tw, th]) * s)
+    if not np.all((sides > 0.5) & (sides < 2.0)):
+        return False
+    return float(np.abs(q - ref_corners).max()) <= 0.35 * max(tw, th) * s
+
+
+_sift = None
+
+
+def _feature_search(hay, origin, tpl, mask, p, k=2, stop_event=None, progress=None):
+    """SIFT keypoints + RANSAC (similarity, or full perspective), then the same strict verification."""
+    global _sift
+    if _sift is None:
+        _sift = cv2.SIFT_create(nfeatures=6000) if hasattr(cv2, "SIFT_create") else cv2.ORB_create(6000)
+    det = _sift
+    th, tw = tpl.shape[:2]
+    up = float(min(4.0, max(1.0, 96.0 / max(1, min(th, tw)))))   # small icons: upsample for keypoints
+    tpl_u = cv2.resize(_gray(tpl), None, fx=up, fy=up, interpolation=cv2.INTER_CUBIC) if up > 1 else _gray(tpl)
+    m_u = None
+    if mask is not None:
+        m_u = cv2.resize(mask, (tpl_u.shape[1], tpl_u.shape[0]), interpolation=cv2.INTER_NEAREST)
+        m_u = cv2.erode(m_u, np.ones((3, 3), np.uint8))
+    kp_t, des_t = det.detectAndCompute(tpl_u, m_u)
+    if des_t is None or len(kp_t) < 6:
+        raise VisionError("This image has too little detail for Features mode - use Template mode "
+                          "(with a rotation range) instead")
+    if progress:
+        progress(1, 3, "keypoints", None)
+    kp_h, des_h = det.detectAndCompute(_gray(hay), None)
+    if des_h is None or len(kp_h) < 6:
+        return []
+    norm = cv2.NORM_L2 if des_t.dtype == np.float32 else cv2.NORM_HAMMING
+    knn = cv2.BFMatcher(norm).knnMatch(des_t, des_h, k=2)
+    good = [m[0] for m in knn if len(m) == 2 and m[0].distance < 0.78 * m[1].distance]
+    if progress:
+        progress(2, 3, f"{len(good)} matches", None)
+    src_all = np.float32([kp_t[m.queryIdx].pt for m in good]) / up
+    dst_all = np.float32([kp_h[m.trainIdx].pt for m in good])
+    smin, smax = float(p.get("scale_min", 1)), float(p.get("scale_max", 1))
+    rot = float(p.get("rotation", 180) or 0)
+    persp = bool(p.get("perspective"))
+    rect = np.float32([[0, 0], [tw, 0], [tw, th], [0, th]])[None]
+    cands = []
+    alive = np.ones(len(good), bool)
+    for _ in range(max(1, k) + 2):
+        if stop_event is not None and stop_event.is_set():
+            break
+        idx = np.nonzero(alive)[0]
+        if len(idx) < 4:
+            break
+        src, dst = src_all[idx], dst_all[idx]
+        # 1) robust similarity (scale + rotation + position): few points are enough and it can't go wild
+        A, inl = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=4.0,
+                                             maxIters=4000)
+        if A is None or inl is None or int(inl.sum()) < 4:
+            break
+        inl = inl.ravel().astype(bool)
+        H = np.vstack([A, [0, 0, 1]])
+        s = float(np.sqrt(abs(np.linalg.det(H[:2, :2]))))
+        a = float(np.degrees(np.arctan2(-H[1, 0], H[0, 0])))   # same sign convention as template mode
+        corners = cv2.perspectiveTransform(rect, H)[0]
+        sane = smin * 0.85 <= s <= smax * 1.15 and (rot >= 180 or abs(a) <= rot + 5)
+        if sane:
+            if persp:
+                # 2) perspective: let ECC bend the similarity into a homography, within reason
+                # the bent fit must still agree with at least as many keypoint matches as the
+                # similarity did - otherwise ECC is just warping a look-alike into shape
+                n_sim = int(inl.sum())
+                starts = [H]
+                if n_sim >= 6:
+                    Hh, _ = cv2.findHomography(src[inl], dst[inl], 0)
+                    if Hh is not None:
+                        starts.append(Hh)
+                for H0 in starts:
+                    H2 = polish(hay, H0, tpl, mask, perspective=True)
+                    if H2 is H or not _sane_quad(H2, corners, tw, th, s):
+                        continue
+                    err = np.linalg.norm(cv2.perspectiveTransform(src[None], H2)[0] - dst, axis=1)
+                    if int((err < 5.0).sum()) >= n_sim:
+                        H = H2
+                        break
+            cands.append(_candidate_from_H(hay, H, tpl, mask, p, origin, s, a))
+        # remove these matches (and every match landing inside that area) and look for another instance
+        poly = corners.reshape(-1, 1, 2).astype(np.float32)
+        for j, gi in enumerate(idx):
+            if inl[j] or cv2.pointPolygonTest(poly, (float(dst_all[gi][0]), float(dst_all[gi][1])), False) >= 0:
+                alive[gi] = False
+    if progress:
+        progress(3, 3, "verified", cands[0] if cands else None)
+    return _rank(cands, k)
+
+
+def search(hay, origin, tpl, mask, p, fast=True, stop_event=None, progress=None, k=4, exhaustive=False):
+    """Ranked, verified candidates for an image step (best first, distinct locations)."""
+    if p.get("match_mode", "template") == "features":
+        return _feature_search(hay, origin, tpl, mask, p, k=k, stop_event=stop_event, progress=progress)
+    return _template_search(hay, origin, tpl, mask, p, fast, stop_event, progress, k, exhaustive)
+
+
+def find_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=None) -> MatchResult:
+    """High level image search for IF IMAGE / FIND IMAGE step params."""
+    t0 = time.perf_counter()
+    tpl_name = p.get("template", "")
+    if not tpl_name:
+        raise VisionError("No template image set")
+    tpl, mask = template_cache.load(assets_dir, tpl_name)
+    rx, ry, rw, rh = resolve_region(p)
+    hay = screenshot if screenshot is not None else grab((rx, ry, rw, rh))
+    threshold = tolerance_to_threshold(p.get("tolerance", 20))
+    cands = search(hay, (rx, ry), tpl, mask, p, fast=fast, stop_event=stop_event, k=2)
+    res = MatchResult(threshold=threshold, shape=p.get("shape", "rect"), mode=p.get("match_mode", "template"))
+    if cands:
+        c = cands[0]
+        res.x, res.y, res.w, res.h = c.x, c.y, c.w, c.h
+        res.confidence, res.scale, res.angle = c.confidence, c.scale, c.angle
+        res.overall, res.detail, res.center = c.overall, c.detail, (c.cx, c.cy)
+        res.found = c.confidence >= threshold and c.color_ok
+        if c.confidence >= threshold and not c.color_ok:
+            res.note = "(colour check failed)"
+        elif c.detail is not None and c.overall >= threshold > c.confidence:
+            res.note = "(overall shape matches but details differ - look-alike rejected)"
+    res.elapsed_ms = (time.perf_counter() - t0) * 1000
+    return res
+
+
+# --------------------------------------------------------------------------- #
+#  Auto-find: scan everything, rank candidates, suggest a tolerance
+# --------------------------------------------------------------------------- #
+@dataclass
+class AutoFindReport:
+    candidates: list            # best first, distinct locations
+    best: Candidate | None
+    runner_up: Candidate | None
+    suggested_tolerance: int | None
+    verdict: str                # "great" | "ok" | "ambiguous" | "weak" | "none"
+    message: str
+    elapsed_ms: float = 0.0
+
+
 def suggest_tolerance(best: float, runner: float) -> tuple[int, str, str]:
     """Pick a threshold between the true hit and the best false hit, with a safety margin
     for lighting / animation changes. Returns (tolerance %, verdict, explanation)."""
@@ -476,7 +850,7 @@ def suggest_tolerance(best: float, runner: float) -> tuple[int, str, str]:
         tol = int(np.ceil((1 - best + 0.02) * 100))
         return (min(95, tol), "weak",
                 f"Best spot only scores {best * 100:.0f}%. The image is probably not on screen, or the scale "
-                "range / mask doesn't fit. Try a wider scale range, a different mask, or re-capture it.")
+                "range / rotation / mask doesn't fit. Try a wider range, a different mask, or re-capture it.")
     thr = runner + gap * 0.6
     thr = min(thr, best - 0.02)           # always accept the real target
     thr = max(thr, 0.5)
@@ -497,112 +871,27 @@ def suggest_tolerance(best: float, runner: float) -> tuple[int, str, str]:
 def auto_find(hay: np.ndarray, origin: tuple[int, int], tpl: np.ndarray, mask, p: dict,
               progress=None, stop_event=None, k: int = 6) -> AutoFindReport:
     """
-    Scan every scale of the step's range, keeping the strongest DISTINCT locations, then
-    re-score them exactly (full resolution, the step's method/colour mode).
+    Scan the step's whole scale/rotation range (or run feature matching), keep the strongest
+    DISTINCT locations, verify each one, and suggest a tolerance.
 
-    progress(done, total, scale, best_candidate_or_None) is called after every scale;
-    best_candidate is re-scored exactly each time it improves, so its confidence "climbs"
-    towards the final value as the sweep goes on.
+    progress(done, total, label, best_candidate_or_None) is called after every scale/angle; the
+    best candidate is verified each time it improves, so its confidence "climbs" during the scan.
     """
     t0 = time.perf_counter()
-    ox, oy = origin
-    method = p.get("method", "ccoeff")
-    gray = bool(p.get("grayscale"))
-    scales = sorted(scale_list(p.get("scale_min", 1), p.get("scale_max", 1), p.get("scale_step", 0.05)))
-    step = abs(scales[1] - scales[0]) if len(scales) > 1 else 0.05
-
-    def prep(img):
-        return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
-
-    hay_m = prep(hay) if gray else hay
-    tpl_m = prep(tpl) if gray else tpl
-    H, W = hay.shape[:2]
-    th, tw = tpl.shape[:2]
-    smallest = min(th, tw) * min(scales)
-    f = float(min(1.0, max(0.25, 18.0 / max(smallest, 1e-6))))
-    if H * W * f * f < 150_000:
-        f = min(1.0, float(np.sqrt(150_000 / max(1, H * W))))
-    hay_c = prep(hay)
-    tpl_c = prep(tpl)
-    if f < 1.0:
-        hay_c = _resize(hay_c, W * f, H * f)
-
-    def refine(cx, cy, s0):
-        """Exact score near a coarse hit (full-res ROI, scale +- half a step)."""
-        best = None
-        for s in sorted({s for s in (s0 - step / 2, s0, s0 + step / 2) if s > 0}):
-            tws, ths = int(round(tw * s)), int(round(th * s))
-            margin = int(max(6, 2.5 / f + 0.08 * max(tws, ths)))
-            rx0, ry0 = max(0, cx - margin), max(0, cy - margin)
-            rx1, ry1 = min(W, cx + tws + margin), min(H, cy + ths + margin)
-            roi = hay_m[ry0:ry1, rx0:rx1]
-            if tws < 3 or ths < 3 or tws > roi.shape[1] or ths > roi.shape[0]:
-                continue
-            t2 = _resize(tpl_m, tws, ths) if (tws, ths) != (tw, th) else tpl_m
-            m2 = _resize(mask, tws, ths, nearest=True) if mask is not None and (tws, ths) != (tw, th) else mask
-            if m2 is not None and not m2.any():
-                continue
-            conf, (lx, ly) = _match(roi, t2, m2, method)
-            if best is None or conf > best[0]:
-                best = (conf, lx + rx0, ly + ry0, tws, ths, s)
-        if best is None:
-            return None
-        conf, x, y, w, h, s = best
-        ok = True
-        if p.get("color_check"):
-            ok = color_check(hay, x, y, w, h, tpl, mask, p.get("tolerance", 20))[0]
-        return Candidate(ox + x, oy + y, w, h, max(0.0, conf), round(s, 3), ok)
-
-    raw = []                   # (coarse_conf, x_full, y_full, w_full, h_full, scale)
-    live_best: Candidate | None = None
-    live_coarse = -1.0
-    for i, s in enumerate(scales):
-        if stop_event is not None and stop_event.is_set():
-            break
-        tws, ths = int(round(tw * s * f)), int(round(th * s * f))
-        if 3 <= tws <= hay_c.shape[1] and 3 <= ths <= hay_c.shape[0]:
-            t2 = _resize(tpl_c, tws, ths) if (tws, ths) != (tw, th) else tpl_c
-            m2 = _resize(mask, tws, ths, nearest=True) if mask is not None and (tws, ths) != (tw, th) else mask
-            if m2 is None or m2.any():
-                cmap = _conf_map(hay_c, t2, m2, method)
-                for conf, (x, y) in _peaks(cmap, 4, tws, ths):
-                    raw.append((conf, int(x / f), int(y / f), int(round(tw * s)), int(round(th * s)), s))
-                    if conf > live_coarse:
-                        live_coarse = conf
-                        cand = refine(int(x / f), int(y / f), s)
-                        if cand and (live_best is None or cand.confidence > live_best.confidence):
-                            live_best = cand
-        if progress:
-            progress(i + 1, len(scales), s, live_best)
-
-    # distinct coarse locations, strongest first -> exact re-score
-    raw.sort(key=lambda r: -r[0])
-    picked = []
-    for r in raw:
-        rect = (r[1], r[2], r[3], r[4])
-        if not any(_same_place(rect, (q[1], q[2], q[3], q[4])) for q in picked):
-            picked.append(r)
-        if len(picked) >= k * 2:
-            break
-    cands = [c for c in (refine(r[1], r[2], r[5]) for r in picked) if c]
-    if live_best:
-        cands.append(live_best)
-    cands.sort(key=lambda c: (c.color_ok, c.confidence), reverse=True)
-    final = []
-    for c in cands:
-        if not any(_same_place(c.rect, d.rect) for d in final):
-            final.append(c)
-    final = final[:k]
-
+    final = search(hay, origin, tpl, mask, p, fast=True, stop_event=stop_event, progress=progress, k=k,
+                   exhaustive=True)
     best = final[0] if final else None
     runner = final[1] if len(final) > 1 else None
     if best is None:
-        rep = AutoFindReport([], None, None, None, "none", "Nothing could be scanned – the template is larger "
-                             "than the search region at every scale.")
+        rep = AutoFindReport([], None, None, None, "none", "Nothing matched - the template is larger than the "
+                             "search region, or (Features mode) no consistent keypoints were found.")
     else:
         tol, verdict, msg = suggest_tolerance(best.confidence, runner.confidence if runner else 0.0)
         if not best.color_ok:
             msg += " (Its average colour differs – strict colour check would reject it.)"
+        if best.detail is not None and best.overall >= 0.5 and best.overall - best.confidence > 0.05:
+            msg += (f" Overall it scores {best.overall * 100:.0f}%, but some details differ, which "
+                    "lowers its confidence.")
         rep = AutoFindReport(final, best, runner, tol, verdict, msg)
     rep.elapsed_ms = (time.perf_counter() - t0) * 1000
     return rep
@@ -614,38 +903,246 @@ def auto_find(hay: np.ndarray, origin: tuple[int, int], tpl: np.ndarray, mask, p
 _easyocr_reader = None
 
 
+def _tesseract(tesseract_cmd: str = ""):
+    import pytesseract
+    cmd = tesseract_cmd or ""
+    if not cmd and sys.platform == "win32":
+        for c in (r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+                  r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"):
+            if os.path.exists(c):
+                cmd = c
+                break
+    if cmd:
+        pytesseract.pytesseract.tesseract_cmd = cmd
+    return pytesseract
+
+
+def _easyocr():
+    global _easyocr_reader
+    import easyocr
+    if _easyocr_reader is None:
+        _easyocr_reader = easyocr.Reader(["en"], gpu=False, verbose=False)
+    return _easyocr_reader
+
+
 def ocr_region(rect, engine: str = "auto", tesseract_cmd: str = "") -> str:
-    img = grab(rect)
-    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    """All text in a screen rectangle as one string (used for $ocr_text)."""
+    words = ocr_words(grab(rect), engine, tesseract_cmd)
+    lines: dict = {}
+    for w in words:
+        lines.setdefault(w.line, []).append(w)
+    return "\n".join(" ".join(x.text for x in sorted(ws, key=lambda w: w.x)) for _, ws in sorted(lines.items()))
+
+
+@dataclass
+class OcrWord:
+    text: str
+    conf: float          # 0..1
+    x: int               # box in the image that was read (original pixels)
+    y: int
+    w: int
+    h: int
+    line: tuple          # words with the same key are on one line
+
+
+def _ocr_variants(img):
+    """Pre-processed versions to try, cheapest / most likely first. Game text is often light on a busy
+    background with an outline, so an inverted and a thresholded copy help; small text gets upscaled."""
+    g = _gray(img)
+    out = [("gray", g, 1.0), ("inverted", 255 - g, 1.0)]
+    if g.shape[0] * g.shape[1] <= 2_600_000:
+        out.append(("gray 2x", cv2.resize(g, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC), 2.0))
+    _, otsu = cv2.threshold(cv2.GaussianBlur(g, (3, 3), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if otsu.mean() < 127:          # tesseract prefers dark text on a light page
+        otsu = 255 - otsu
+    out.append(("threshold", otsu, 1.0))
+    return out
+
+
+def ocr_words(img, engine: str = "auto", tesseract_cmd: str = "", variant=None) -> list:
+    """Words with boxes. `variant` is (name, image, factor) from _ocr_variants (default: plain gray)."""
+    name, im, fac = variant or ("gray", _gray(img), 1.0)
     errors = []
     if engine in ("auto", "tesseract"):
         try:
-            import pytesseract
-            cmd = tesseract_cmd or ""
-            if not cmd and sys.platform == "win32":
-                for c in (r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-                          r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"):
-                    if os.path.exists(c):
-                        cmd = c
-                        break
-            if cmd:
-                pytesseract.pytesseract.tesseract_cmd = cmd
-            # upscale small text a bit - tesseract likes ~30px glyphs
-            if rgb.shape[0] < 400:
-                rgb2 = cv2.resize(rgb, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-            else:
-                rgb2 = rgb
-            return pytesseract.image_to_string(rgb2)
+            pt = _tesseract(tesseract_cmd)
+            d = pt.image_to_data(im, config="--psm 11", output_type=pt.Output.DICT)
+            out = []
+            for i, t in enumerate(d["text"]):
+                t = (t or "").strip()
+                if not t:
+                    continue
+                out.append(OcrWord(t, max(0.0, float(d["conf"][i])) / 100.0,
+                                   int(d["left"][i] / fac), int(d["top"][i] / fac),
+                                   max(1, int(d["width"][i] / fac)), max(1, int(d["height"][i] / fac)),
+                                   (d["block_num"][i], d["par_num"][i], d["line_num"][i])))
+            return out
         except Exception as e:  # ImportError / TesseractNotFoundError
             errors.append(f"tesseract: {e}")
     if engine in ("auto", "easyocr"):
         try:
-            global _easyocr_reader
-            import easyocr
-            if _easyocr_reader is None:
-                _easyocr_reader = easyocr.Reader(["en"], gpu=False, verbose=False)
-            return " ".join(_easyocr_reader.readtext(rgb, detail=0))
+            reader = _easyocr()
+            rgb = cv2.cvtColor(im, cv2.COLOR_GRAY2RGB) if im.ndim == 2 else cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
+            out = []
+            for n, (box, text, conf) in enumerate(reader.readtext(rgb)):
+                xs, ys = [pt[0] for pt in box], [pt[1] for pt in box]
+                x0, y0, x1, y1 = min(xs) / fac, min(ys) / fac, max(xs) / fac, max(ys) / fac
+                parts = text.split()
+                total = max(1, sum(len(p) for p in parts) + len(parts) - 1)
+                cx = x0
+                for part in parts:     # easyocr gives phrases: split the box by character count
+                    pw = (x1 - x0) * len(part) / total
+                    out.append(OcrWord(part, float(conf), int(cx), int(y0), max(1, int(pw)), max(1, int(y1 - y0)),
+                                       (n,)))
+                    cx += pw + (x1 - x0) / total
+            return out
         except Exception as e:
             errors.append(f"easyocr: {e}")
     raise VisionError("No OCR engine available. Install Tesseract + `pip install pytesseract` "
                       "or `pip install easyocr`. (" + "; ".join(errors) + ")")
+
+
+_LOOKALIKE = str.maketrans({"0": "o", "1": "l", "i": "l", "|": "l", "!": "l", "5": "s", "8": "b"})
+_EDGE_PUNCT = "\"'`.,:;!?()[]{}<>«»“”‘’*_-–—~"
+
+
+def _norm_token(t: str, case: bool, lookalikes: bool) -> str:
+    import unicodedata
+    t = unicodedata.normalize("NFKC", t).strip(_EDGE_PUNCT + " ")
+    if not case or lookalikes:
+        t = t.lower()
+    if lookalikes:
+        t = t.translate(_LOOKALIKE)
+    return t
+
+
+def _similarity(a: str, b: str) -> float:
+    """1 - edit distance / longer length."""
+    if a == b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return 1.0 - prev[-1] / max(len(a), len(b))
+
+
+@dataclass
+class TextHit:
+    text: str            # what was read
+    similarity: float    # 0..1 against the wanted text
+    conf: float          # OCR confidence 0..1
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+def match_text(words: list, wanted: str, case=False, whole_word=True, similarity=1.0, lookalikes=False):
+    """Find `wanted` (one or more words) in OCR words. Returns (hits, near_misses), each in reading order.
+    Whole-word matching means 'LOGAN' never matches inside 'SLOGAN' or 'LOGANS'; with similarity 100%
+    a different word in the same font ('LOGIN', 'HOGAN') never matches either."""
+    target = [_norm_token(t, case, lookalikes) for t in str(wanted).split()]
+    target = [t for t in target if t]
+    if not target:
+        return [], []
+    tgt = "".join(target)
+    lines: dict = {}
+    for w in words:
+        lines.setdefault(w.line, []).append(w)
+    hits, near = [], []
+    for key in sorted(lines, key=lambda k: min(w.y for w in lines[k])):
+        ws = sorted(lines[key], key=lambda w: w.x)
+        toks = [_norm_token(w.text, case, lookalikes) for w in ws]
+        for i in range(len(ws)):
+            for j in range(i, min(len(ws), i + len(target) + 2)):
+                span = ws[i:j + 1]
+                comp = "".join(toks[i:j + 1])
+                if not comp:
+                    continue
+                raw = " ".join(w.text for w in span)
+                x0, y0 = min(w.x for w in span), min(w.y for w in span)
+                x1, y1 = max(w.x + w.w for w in span), max(w.y + w.h for w in span)
+                conf = float(np.mean([w.conf for w in span]))
+                if whole_word:
+                    sim = _similarity(comp, tgt)
+                    box = (x0, y0, x1 - x0, y1 - y0)
+                else:
+                    pos = comp.find(tgt)
+                    if pos >= 0 and i == j:     # inside one word: narrow the box to those characters
+                        cw = (x1 - x0) / max(1, len(comp))
+                        box = (int(x0 + pos * cw), y0, max(1, int(len(tgt) * cw)), y1 - y0)
+                        sim = 1.0
+                    elif pos >= 0:
+                        box, sim = (x0, y0, x1 - x0, y1 - y0), 1.0
+                    else:
+                        box, sim = (x0, y0, x1 - x0, y1 - y0), _similarity(comp, tgt)
+                hit = TextHit(raw, sim, conf, *box)
+                if sim >= similarity - 1e-9:
+                    hits.append(hit)
+                elif sim >= 0.5 and j == i + len(target) - 1:
+                    near.append(hit)
+    # one hit per place (a 2-word span and its 1-word part can both match when similarity < 100%)
+    out = []
+    for h in sorted(hits, key=lambda h: (-h.similarity, -h.conf)):
+        if not any(_same_place((h.x, h.y, h.w, h.h), (o.x, o.y, o.w, o.h)) for o in out):
+            out.append(h)
+    out.sort(key=lambda h: (round(h.y / max(8, h.h)), h.x))       # reading order
+    near = [n for n in near if not any(_same_place((n.x, n.y, n.w, n.h), (o.x, o.y, o.w, o.h)) for o in out)]
+    near.sort(key=lambda h: -h.similarity)
+    return out, near
+
+
+def find_text(p: dict, engine: str = "auto", tesseract_cmd: str = "", screenshot=None,
+              stop_event=None) -> MatchResult:
+    """Locate text on screen (FIND TEXT / IF TEXT). Returns a MatchResult whose box is the text, so
+    'click it' and CLICK MATCH work exactly like for images. mode='text', note lists look-alike
+    words that were seen but NOT accepted."""
+    t0 = time.perf_counter()
+    wanted = str(p.get("text", "")).strip()
+    if not wanted:
+        raise VisionError("No text to look for")
+    rx, ry, rw, rh = resolve_region(p)
+    img = screenshot if screenshot is not None else grab((rx, ry, rw, rh))
+    sim = max(0.5, min(1.0, float(p.get("similarity", 100)) / 100.0))
+    opts = dict(case=bool(p.get("case")), whole_word=bool(p.get("whole_word", True)), similarity=sim,
+                lookalikes=bool(p.get("lookalikes", False)))
+    hits, near_all, read_text = [], [], []
+    for variant in _ocr_variants(img):
+        if stop_event is not None and stop_event.is_set():
+            break
+        words = ocr_words(img, engine, tesseract_cmd, variant)
+        if not read_text:
+            read_text = [w.text for w in words]
+        min_conf = float(p.get("min_conf", 0) or 0) / 100.0
+        hits, near = match_text([w for w in words if w.conf >= min_conf], wanted, **opts)
+        for n in near:
+            if not any(n.text == m.text for m in near_all):
+                near_all.append(n)
+        if hits:
+            break
+    res = MatchResult(threshold=sim, mode="text", shape="rect")
+    res.ocr_text = " ".join(read_text)
+    idx = max(1, int(p.get("occurrence", 1) or 1))
+    notes = []
+    if hits and idx <= len(hits):
+        h = hits[idx - 1]
+        res.found = True
+        res.x, res.y, res.w, res.h = h.x + rx, h.y + ry, h.w, h.h
+        res.confidence = h.similarity
+        res.overall = h.conf
+        res.matched = h.text
+        if len(hits) > 1:
+            notes.append(f"{len(hits)} places read as {wanted!r} – using #{idx} (top-left first)")
+    elif hits:
+        notes.append(f"only {len(hits)} match(es), occurrence #{idx} asked")
+    if near_all:
+        shown = ", ".join(f"{n.text!r} {n.similarity * 100:.0f}%" for n in near_all[:4])
+        notes.append(f"ignored similar text: {shown}")
+    res.note = "; ".join(notes)
+    res.elapsed_ms = (time.perf_counter() - t0) * 1000
+    return res

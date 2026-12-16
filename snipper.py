@@ -604,7 +604,12 @@ class HighlightOverlay(QWidget):
 
 def flash_match(result, color=None, duration_ms=1600):
     """Show a glowing overlay around a vision.MatchResult."""
-    text = f"{result.confidence * 100:.1f}%  @ {result.scale:.2f}x"
+    if getattr(result, "mode", "") == "text":
+        if not result.found:
+            return None
+        text = f"“{result.matched}”"
+    else:
+        text = f"{result.confidence * 100:.1f}%  @ {result.scale:.2f}x"
     if color is None:
         color = "#39ff88" if result.found else "#ff5c5c"
     ov = HighlightOverlay((result.x, result.y, result.w, result.h), result.shape, text, color, duration_ms)

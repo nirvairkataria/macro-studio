@@ -78,6 +78,49 @@ def image_opts(p: dict) -> list[str]:
         o.append("Gray: yes")
     if p.get("color_check"):
         o.append("ColorCheck: yes")
+    if p.get("match_mode", "template") == "features":
+        o.append("Mode: Features")
+        if float(p.get("rotation", 0) or 0) != 180:
+            o.append(f"Rotate: {fnum(p.get('rotation', 0))}")
+        if p.get("perspective"):
+            o.append("Perspective: yes")
+    elif float(p.get("rotation", 0) or 0):
+        o.append(f"Rotate: {fnum(p.get('rotation', 0))}")
+    if not p.get("detail_check", True):
+        o.append("Detail: off")
+    return o
+
+
+def text_opts(p: dict) -> list[str]:
+    o = [f"Region: {region_text(p)}"]
+    if p.get("case"):
+        o.append("Case: yes")
+    if not p.get("whole_word", True):
+        o.append("Whole: no")
+    if float(p.get("similarity", 100)) < 100:
+        o.append(f"Similar: {fnum(p['similarity'])}%")
+    if p.get("lookalikes"):
+        o.append("Lookalikes: yes")
+    if float(p.get("min_conf", 0) or 0) > 0:
+        o.append(f"MinConf: {fnum(p['min_conf'])}%")
+    if int(p.get("occurrence", 1) or 1) > 1:
+        o.append(f"Index: {int(p['occurrence'])}")
+    return o
+
+
+def find_opts(p: dict) -> list[str]:
+    o = [f"Then: {then_text(p.get('then', 'none'))}"]
+    if p.get("offset_x") or p.get("offset_y"):
+        o.append(f"Offset: ({int(p.get('offset_x', 0))}, {int(p.get('offset_y', 0))})")
+    if p.get("random"):
+        o.append(f"Random: {int(p['random'])}")
+    if int(p.get("timeout", 0) or 0):
+        o.append(f"Timeout: {int(p['timeout'])}")
+    of = p.get("on_fail", "continue")
+    if of == "goto":
+        o.append(f"OnFail: Goto {p.get('fail_label', '')}")
+    elif of == "stop":
+        o.append("OnFail: Stop")
     return o
 
 
@@ -143,25 +186,11 @@ def step_to_line(s: Step) -> str:
         return f"IF IMAGE {neg} {q(p.get('template', ''))} [{', '.join(image_opts(p))}]"
     if t == T.IF_TEXT:
         neg = "NOT FOUND" if p.get("negate") else "FOUND"
-        o = [f"Region: {region_text(p)}"]
-        if p.get("case"):
-            o.append("Case: yes")
-        return f"IF TEXT {neg} {q(p.get('text', ''))} [{', '.join(o)}]"
+        return f"IF TEXT {neg} {q(p.get('text', ''))} [{', '.join(text_opts(p))}]"
     if t == T.FIND_IMAGE:
-        o = image_opts(p)
-        o.append(f"Then: {then_text(p.get('then', 'none'))}")
-        if p.get("offset_x") or p.get("offset_y"):
-            o.append(f"Offset: ({int(p.get('offset_x', 0))}, {int(p.get('offset_y', 0))})")
-        if p.get("random"):
-            o.append(f"Random: {int(p['random'])}")
-        if int(p.get("timeout", 0) or 0):
-            o.append(f"Timeout: {int(p['timeout'])}")
-        of = p.get("on_fail", "continue")
-        if of == "goto":
-            o.append(f"OnFail: Goto {p.get('fail_label', '')}")
-        elif of == "stop":
-            o.append("OnFail: Stop")
-        return f"FIND IMAGE {q(p.get('template', ''))} [{', '.join(o)}]"
+        return f"FIND IMAGE {q(p.get('template', ''))} [{', '.join(image_opts(p) + find_opts(p))}]"
+    if t == T.FIND_TEXT:
+        return f"FIND TEXT {q(p.get('text', ''))} [{', '.join(text_opts(p) + find_opts(p))}]"
     if t == T.ELSE:
         return "ELSE"
     if t == T.ENDIF:
@@ -248,7 +277,15 @@ def describe(s: Step) -> tuple[str, str]:
     if t in (T.IF_IMAGE, T.FIND_IMAGE):
         smin, smax = float(p.get("scale_min", 1)), float(p.get("scale_max", 1))
         sc = f"{smin:.2f}x" if smin == smax else f"{smin:.2f}–{smax:.2f}x"
-        detail = (f"{p.get('template', '(no image)')}   {SHAPE_NAMES.get(p.get('shape', 'rect'))} · {sc} · "
+        rot = float(p.get("rotation", 0) or 0)
+        how = ""
+        if p.get("match_mode") == "features":
+            how = " · features" + (" + perspective" if p.get("perspective") else "")
+            if rot < 180:
+                how += f" ±{fnum(rot)}°"
+        elif rot:
+            how = f" · ±{fnum(rot)}°"
+        detail = (f"{p.get('template') or '(no image)'}   {SHAPE_NAMES.get(p.get('shape', 'rect'))} · {sc}{how} · "
                   f"tol {fnum(p.get('tolerance', 20))}% · {region_text(p)}")
         if t == T.IF_IMAGE:
             return ("If image NOT found" if p.get("negate") else "If image found"), detail
@@ -262,9 +299,27 @@ def describe(s: Step) -> tuple[str, str]:
         elif p.get("on_fail") == "stop":
             extra.append("else stop")
         return "Search for image", detail + ("  ⇒ " + ", ".join(extra) if extra else "")
-    if t == T.IF_TEXT:
-        return ("If text NOT found" if p.get("negate") else "If text found"), \
-            f"{q(p.get('text', ''))} in {region_text(p)}"
+    if t in (T.IF_TEXT, T.FIND_TEXT):
+        how = []
+        how.append("whole word" if p.get("whole_word", True) else "anywhere in words")
+        how.append("case sensitive" if p.get("case") else "any case")
+        if float(p.get("similarity", 100)) < 100:
+            how.append(f"≥{fnum(p['similarity'])}% similar")
+        if int(p.get("occurrence", 1) or 1) > 1:
+            how.append(f"#{int(p['occurrence'])}")
+        detail = f"{q(p.get('text', ''))}   {' · '.join(how)} · {region_text(p)}"
+        if t == T.IF_TEXT:
+            return ("If text NOT found" if p.get("negate") else "If text found"), detail
+        extra = []
+        if p.get("then", "none") != "none":
+            extra.append(then_text(p["then"]).lower())
+        if int(p.get("timeout", 0) or 0):
+            extra.append(f"wait ≤ {int(p['timeout'])} ms")
+        if p.get("on_fail") == "goto":
+            extra.append(f"else goto {p.get('fail_label', '')}")
+        elif p.get("on_fail") == "stop":
+            extra.append("else stop")
+        return "Search for text", detail + ("  ⇒ " + ", ".join(extra) if extra else "")
     if t == T.REPEAT:
         c = int(p.get("count", 1))
         return "Repeat", "forever" if c < 0 else f"{c} times"
@@ -437,10 +492,76 @@ def _apply_image_opts(opts: dict, p: dict, extra_ok=()):
             p["grayscale"] = _bool(v)
         elif k in ("colorcheck", "colourcheck"):
             p["color_check"] = _bool(v)
+        elif k in ("rotate", "rotation"):
+            vv = v.strip().lstrip("±+").rstrip("°").strip()
+            p["rotation"] = max(0.0, min(180.0, abs(_float(vv, "rotation"))))
+            p["_rot_set"] = True
+        elif k == "mode":
+            mv = v.strip().lower()
+            if mv not in ("template", "features", "feature"):
+                raise DslError("Mode must be Template or Features")
+            p["match_mode"] = "features" if mv.startswith("feature") else "template"
+        elif k in ("perspective", "skew"):
+            p["perspective"] = _bool(v)
+        elif k in ("detail", "detailcheck"):
+            p["detail_check"] = _bool(v)
         elif k in extra_ok:
             continue
         else:
             raise DslError(f"Unknown option '{k}'")
+    if p.pop("_rot_set", False) is False and p.get("match_mode") == "features" and "mode" in opts:
+        p["rotation"] = 180
+    if p.get("perspective") and p.get("match_mode") != "features":
+        raise DslError("Perspective needs Mode: Features")
+
+
+def _apply_text_opts(opts: dict, p: dict, extra_ok=()):
+    for k, v in opts.items():
+        if k == "region":
+            _region(v, p)
+        elif k == "case":
+            p["case"] = _bool(v)
+        elif k in ("whole", "wholeword"):
+            p["whole_word"] = _bool(v)
+        elif k in ("similar", "similarity"):
+            p["similarity"] = max(50, min(100, _float(v.rstrip("%").strip(), "similarity")))
+        elif k in ("lookalikes", "lookalike"):
+            p["lookalikes"] = _bool(v)
+        elif k in ("minconf", "conf"):
+            p["min_conf"] = max(0, min(100, _float(v.rstrip("%").strip(), "confidence")))
+        elif k in ("index", "occurrence"):
+            p["occurrence"] = max(1, _int(v))
+        elif k in extra_ok:
+            continue
+        else:
+            raise DslError(f"Unknown option '{k}'")
+
+
+def _apply_find_opts(opts: dict, p: dict):
+    for k, v in opts.items():
+        lv = v.strip().lower()
+        if k == "then":
+            lv = lv.replace("click ", "").replace("doubleclick", "double").replace("double click", "double")
+            if lv not in ("none", "move", "left", "right", "middle", "double"):
+                raise DslError("Then must be None, Move, Click Left/Right/Middle or Double Click")
+            p["then"] = lv
+        elif k == "offset":
+            p["offset_x"], p["offset_y"] = _point(v)
+        elif k == "random":
+            p["random"] = max(0, _int(v))
+        elif k == "timeout":
+            p["timeout"] = max(0, _int(v))
+        elif k == "onfail":
+            if lv == "continue":
+                p["on_fail"] = "continue"
+            elif lv == "stop":
+                p["on_fail"] = "stop"
+            else:
+                m2 = re.match(r"^goto\s*:?\s*(\S+)$", v.strip(), re.I)
+                if not m2:
+                    raise DslError("OnFail must be Continue, Stop or Goto <label>")
+                p["on_fail"] = "goto"
+                p["fail_label"] = m2.group(1)
 
 
 def _button(word: str) -> str:
@@ -486,13 +607,7 @@ def parse_line(body: str) -> Step:
             if not m:
                 raise DslError('Syntax: IF TEXT FOUND "text" [Region: ...]')
             st = Step.new(T.IF_TEXT, text=_string(main), negate=bool(m.group(1)))
-            for k, v in opts.items():
-                if k == "region":
-                    _region(v, st.params)
-                elif k == "case":
-                    st.params["case"] = _bool(v)
-                else:
-                    raise DslError(f"Unknown option '{k}'")
+            _apply_text_opts(opts, st.params)
             return st
         if r_up.startswith("PIXEL"):
             main, opts = split_opts(rest)
@@ -592,36 +707,17 @@ def parse_line(body: str) -> Step:
             raise DslError("Syntax: WAIT <ms>")
         return Step.new(T.WAIT, ms=max(0, _int(mwords[1], "duration in ms")))
     if kw in ("FIND", "SEARCH"):
-        m = re.match(r"^(?:FIND|SEARCH)\s+(?:FOR\s+)?IMAGE\s+", main, re.I)
+        m = re.match(r"^(?:FIND|SEARCH)\s+(?:FOR\s+)?(IMAGE|TEXT)\s+", main, re.I)
         if not m:
-            raise DslError('Syntax: FIND IMAGE "file.png" [options]')
-        st = Step.new(T.FIND_IMAGE, template=_string(main, "image file name"))
+            raise DslError('Syntax: FIND IMAGE "file.png" [options]  or  FIND TEXT "words" [options]')
         extra = ("then", "offset", "random", "timeout", "onfail")
-        _apply_image_opts(opts, st.params, extra_ok=extra)
-        for k, v in opts.items():
-            lv = v.strip().lower()
-            if k == "then":
-                lv = lv.replace("click ", "").replace("doubleclick", "double").replace("double click", "double")
-                if lv not in ("none", "move", "left", "right", "middle", "double"):
-                    raise DslError("Then must be None, Move, Click Left/Right/Middle or Double Click")
-                st.params["then"] = lv
-            elif k == "offset":
-                st.params["offset_x"], st.params["offset_y"] = _point(v)
-            elif k == "random":
-                st.params["random"] = max(0, _int(v))
-            elif k == "timeout":
-                st.params["timeout"] = max(0, _int(v))
-            elif k == "onfail":
-                if lv == "continue":
-                    st.params["on_fail"] = "continue"
-                elif lv == "stop":
-                    st.params["on_fail"] = "stop"
-                else:
-                    m2 = re.match(r"^goto\s*:?\s*(\S+)$", v.strip(), re.I)
-                    if not m2:
-                        raise DslError("OnFail must be Continue, Stop or Goto <label>")
-                    st.params["on_fail"] = "goto"
-                    st.params["fail_label"] = m2.group(1)
+        if m.group(1).upper() == "TEXT":
+            st = Step.new(T.FIND_TEXT, text=_string(main, "text to find"))
+            _apply_text_opts(opts, st.params, extra_ok=extra)
+        else:
+            st = Step.new(T.FIND_IMAGE, template=_string(main, "image file name"))
+            _apply_image_opts(opts, st.params, extra_ok=extra)
+        _apply_find_opts(opts, st.params)
         return st
     if up in ("ELSE",):
         return Step.new(T.ELSE)
@@ -692,7 +788,13 @@ IMAGE        IF IMAGE FOUND "enemy.png" [Mask: Diamond, Scale: 0.50-1.50, Tol: 2
              FIND IMAGE "btn.png" [Tol: 15%, Then: Click Left, Timeout: 5000, OnFail: Goto retry]
              options: Mask: Rectangle|Circle|Diamond|Freeform  Scale: a-b  Step: 0.05  Tol: n%
                       Region: Desktop|Monitor N|(x,y,w,h)  Method: CCOEFF|SQDIFF  Gray: yes  ColorCheck: yes
-OCR          IF TEXT FOUND "Victory" [Region: (0,0,800,200), Case: no]
+                      Rotate: 30 (search ±30°)  Mode: Features (fast, any rotation)  Perspective: yes
+                      Detail: off (allow look-alikes - not recommended)
+TEXT (OCR)   FIND TEXT "LOGAN" [Then: Click Left, Timeout: 5000, OnFail: Goto retry]
+             IF TEXT FOUND "Victory" [Region: (0,0,800,200)]     IF TEXT NOT FOUND "Loading"
+             options: Region: ...  Case: yes  Whole: no (also inside longer words)  Similar: 90%
+                      Lookalikes: yes (O=0, I=1=l, S=5, B=8)  MinConf: 60%  Index: 2 (2nd match)
+             Whole-word + 100% similar (default): "LOGAN" never clicks LOGIN, HOGAN, SLOGAN, LOGANS
 MISC         LOG "count is {$count}"   STOP   # comment   // disabled line   step ; trailing note
 VARIABLES    set automatically: $found $match_x $match_y $match_conf $match_scale $mouse_x $mouse_y
              $loop (current REPEAT iteration, starting at 1)  $ocr_text

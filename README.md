@@ -29,7 +29,7 @@ python main.py
 **Games:** many games (including Wizard101) ignore input from programs that run with lower privileges than the
 game. If clicks or keys don't register, start your terminal **as Administrator** and run `python main.py` from there.
 
-**Optional OCR** (the *If text found* step): install Tesseract from
+**Optional OCR** (the *Search for text* and *If text found* steps): install Tesseract from
 https://github.com/UB-Mannheim/tesseract/wiki and then run `pip install pytesseract`. Alternatively, run
 `pip install easyocr`, which is a large download.
 
@@ -57,6 +57,19 @@ All hotkeys can be changed under **Settings → Hotkeys**, and combos like `ctrl
   game shows it bigger or smaller.
 * **Colour tolerance**: 20% means a match needs ≥ 80% confidence. *Strict colour check* also compares the average
   colour inside the mask.
+* **Detail check (reject look-alikes)**, on by default: after a candidate is found, it is straightened to the
+  template's size and angle and compared area by area. The same button with a different letter, number or
+  symbol is rejected even when the overall shape matches well. On a test screen, the same game font reading
+  *L0GAN*, *SLOGAN* or *LOGANS* scored 92–96% overall but was rejected (50% and 0%), while the real *LOGAN* scored
+  100%.
+* **Mode / Rotation**:
+  * *Template* (default) compares pixels, works for every image and tolerates about ±10° of rotation even at 0.
+    Set *Rotation ± N°* to search tilted copies too. Up to ±30° takes about 1.5 s on a 1600×1000 area; ±180° takes
+    about 3 s. A smaller search region speeds both up.
+  * *Features* matches distinctive points, so it finds the image at **any angle** in about 0.2 s. It needs an
+    image with some detail (edges, corners, text) and refuses flat ones. *Perspective / skew* additionally
+    accepts the image seen at an angle.
+  * Every mode goes through the same detail check, so the looser search does not mean more false clicks.
 * **Search region**: the whole desktop, one monitor, or a rectangle drawn on screen. A smaller region is much
   faster.
 * **Test Match**: scans the screen right away, then draws a glowing box around the best hit with its confidence
@@ -77,8 +90,44 @@ All hotkeys can be changed under **Settings → Hotkeys**, and combos like `ctrl
 * **Search for image** is a find-and-click step. It can keep scanning until a timeout, and then continue, stop,
   or go to a label.
 
+### Text steps (OCR)
+
+**Search for text** reads the screen (or a region), finds the words you typed and can click them. Like *Search
+for image*, it can click, double-click or just move there, with an offset or random radius, wait up to a timeout,
+and continue, stop or go to a label if the text is missing. *Click found image* and `$match_x/$match_y` work
+after it too. **If text found / NOT found** uses the same matching as a condition.
+
+It is strict by default, so text in the same font with different content is not clicked:
+
+* **Whole words only**: `LOGAN` matches the word LOGAN, never SLOGAN or LOGANS.
+* **Similarity 100%**: every letter must match, so LOGIN and HOGAN are rejected. Lower it only if the OCR keeps
+  misreading one letter of a stylised font (at 80%, LOGAN would also accept LOGIN).
+* **Case sensitive** is off, so all-caps game text matches `logan` too.
+* *Treat O/0, I/1/l, S/5, B/8 as equal* is off by default. It helps with fonts the OCR misreads.
+* *Use match #* picks the Nth place when the text appears more than once (reading order). The log notes when there
+  were several, and lists similar words it ignored.
+
+**Limitation:** OCR reads letters, not pixels. In fonts where two strings look almost the same, such as `L0GAN`
+with a zero versus `LOGAN`, it may read both the same way. When that matters, capture the word as an **image**
+instead: the detail check tells them apart.
+
 Keep the Macro Studio window **off the part of the screen being searched**: put it on a second monitor, or turn
 on *Settings → Playback → Minimize window while playing*. Otherwise the window can hide the target.
+
+## Importing from Macro Recorder
+
+Use **File → Import Macro Recorder CSV…** (or open a `.csv` with *File → Open*) to import a file made with Macro
+Recorder's *File » Export to CSV*. That export is a list of quoted `"action";"value"` pairs, for example
+`"Mouse left click";"509, 378";"Wait";"500 ms";"Key press";"W";`. Macro Recorder itself can only export CSV, not
+import it.
+
+* Mouse clicks, double clicks, button down/up, moves and the wheel become mouse steps at the same coordinates.
+  *Key press/down/up* becomes key steps, *Wait* becomes waits, and *Text*, *Label* and *Goto* are converted too.
+* **Search for image**: the CSV does not contain the images. These steps are imported as *search once, left-click
+  it if found, otherwise continue*, and are marked red until you double-click each one and capture the image.
+  Check the click and failure behaviour against your original macro.
+* Actions the importer doesn't recognise are kept as disabled comments, and the import report lists them.
+  Nothing is silently dropped.
 
 ## Files
 
@@ -87,7 +136,8 @@ on *Settings → Playback → Minimize window while playing*. Otherwise the wind
 | `main.py` | Entry point. Sets per-monitor DPI awareness so all coordinates are physical pixels. |
 | `models.py` | Step and Macro data model, JSON save/load (with a `<name>_assets/` folder for images), block-structure analysis. |
 | `dsl.py` | Code View language: generator, parser and the descriptions shown in the list. |
-| `vision.py` | `mss` capture, multi-scale masked template matching (coarse-to-fine), pixel checks, OCR. |
+| `vision.py` | `mss` capture, multi-scale/rotation masked template matching (coarse-to-fine), SIFT feature matching, sub-pixel alignment + detail verification, pixel checks, OCR word location. |
+| `importers.py` | Import of Macro Recorder *Export to CSV* files. |
 | `engine.py` | `QThread` playback: IF/ELSE/ENDIF, REPEAT/BREAK, LABEL/GOTO, variables, safe expressions, input backend. |
 | `recorder.py` | Global `pynput` recording and conversion into steps. |
 | `snipper.py` | Multi-monitor capture overlay (shapes, region, eyedropper) and the match highlight. |

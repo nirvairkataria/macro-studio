@@ -71,7 +71,9 @@ MENU_KEY = [("Key press", T.KEY, {"action": "press"}), ("Key down", T.KEY, {"act
 MENU_WAIT = [("Wait", T.WAIT, {}), ("Random wait", T.RANDOM_WAIT, {})]
 MENU_IMAGE = [("Search for image (find + click)", T.FIND_IMAGE, {}), ("If image found", T.IF_IMAGE, {}),
               ("If image NOT found", T.IF_IMAGE, {"negate": True}), None,
-              ("If pixel color", T.IF_PIXEL, {}), ("If text found (OCR)", T.IF_TEXT, {})]
+              ("If pixel color", T.IF_PIXEL, {}), None,
+              ("Search for text (find + click, OCR)", T.FIND_TEXT, {}), ("If text found (OCR)", T.IF_TEXT, {}),
+              ("If text NOT found (OCR)", T.IF_TEXT, {"negate": True})]
 MENU_LOGIC = [("If variable", T.IF_VAR, {}), ("Else", T.ELSE, {}), ("End if", T.ENDIF, {}), None,
               ("Repeat", T.REPEAT, {}), ("End repeat", T.END_REPEAT, {}), ("Break loop", T.BREAK, {}), None,
               ("Label", T.LABEL, {}), ("Goto label", T.GOTO, {}), ("Set variable", T.SET_VAR, {})]
@@ -652,6 +654,8 @@ class MainWindow(QMainWindow):
         self.a_save = self._act("Save", self.save_macro, "Ctrl+S")
         self.a_saveas = self._act("Save As…", self.save_macro_as, "Ctrl+Shift+S")
         self.a_export = self._act("Export script (.txt)…", self.export_script)
+        self.a_import_mr = self._act("Import Macro Recorder CSV…", self.import_macrorecorder, tip=
+                                     "Open a macro exported from Macro Recorder with File » Export to CSV")
         self.a_quit = self._act("Exit", self.close)
         self.a_undo = self._act("Undo", self.undo, "Ctrl+Z")
         self.a_redo = self._act("Redo", self.redo, "Ctrl+Y")
@@ -679,6 +683,8 @@ class MainWindow(QMainWindow):
         self.recent_menu.aboutToShow.connect(self._fill_recent)
         fm.addSeparator()
         fm.addActions([self.a_save, self.a_saveas, self.a_export])
+        fm.addSeparator()
+        fm.addAction(self.a_import_mr)
         fm.addSeparator()
         fm.addAction(self.a_settings)
         fm.addSeparator()
@@ -1270,8 +1276,12 @@ class MainWindow(QMainWindow):
         if self.state != "idle" or not self._confirm_discard():
             return
         if not path:
-            path, _ = QFileDialog.getOpenFileName(self, "Open macro", "", "Macro files (*.json)")
+            path, _ = QFileDialog.getOpenFileName(self, "Open macro", "",
+                                                  "Macro files (*.json);;Macro Recorder CSV export (*.csv)")
         if not path:
+            return
+        if path.lower().endswith(".csv"):
+            self.import_macrorecorder(path, confirmed=True)
             return
         try:
             self._set_macro(Macro.load(path))
@@ -1279,6 +1289,30 @@ class MainWindow(QMainWindow):
             self.log_message("info", f"Opened {path}")
         except Exception as e:
             QMessageBox.critical(self, "Open failed", f"Could not open {path}:\n{e}")
+
+    def import_macrorecorder(self, path=None, confirmed=False):
+        """Macro Recorder 'Export to CSV' file -> new (unsaved) macro."""
+        if self.state != "idle" or (not confirmed and not self._confirm_discard()):
+            return
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "Import Macro Recorder CSV", "",
+                                                  "Macro Recorder CSV export (*.csv);;All files (*)")
+        if not path:
+            return
+        from importers import import_macrorecorder_csv
+        try:
+            rep = import_macrorecorder_csv(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Import failed", f"Could not import {path}:\n{e}")
+            return
+        name = os.path.splitext(os.path.basename(path))[0]
+        self._set_macro(Macro(name=name, steps=rep.steps))
+        self.dirty = True
+        self._update_title()
+        self.log_message("ok" if not (rep.unknown or rep.needs_image) else "warn",
+                         f"Imported {path}: " + rep.summary().replace("\n", " "))
+        QMessageBox.information(self, "Macro Recorder import", rep.summary() +
+                                "\n\nSave it with File » Save As to keep it as a Macro Studio macro.")
 
     def _fill_recent(self):
         self.recent_menu.clear()

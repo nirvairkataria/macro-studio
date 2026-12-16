@@ -547,6 +547,55 @@ class IfPixelEditor(Editor):
         return self.p
 
 
+def build_find_actions(ed, p, ctx) -> QGroupBox:
+    """'When found / not found' group shared by Search for image / Search for text."""
+    abox = QGroupBox("When found / not found")
+    al = QGridLayout(abox)
+    ed.then = QComboBox()
+    for v, t in [("none", "Do nothing (just remember position)"), ("move", "Move mouse to it"),
+                 ("left", "Left click it"), ("right", "Right click it"), ("middle", "Middle click it"),
+                 ("double", "Double click it")]:
+        ed.then.addItem(t, v)
+    ed.then.setCurrentIndex(max(0, ed.then.findData(p.get("then", "left"))))
+    ed.ox = spin(-5000, 5000, p.get("offset_x", 0), " px")
+    ed.oy = spin(-5000, 5000, p.get("offset_y", 0), " px")
+    ed.rnd = spin(0, 500, p.get("random", 0), " px")
+    ed.timeout = spin(0, 3_600_000, p.get("timeout", 0), " ms", 500)
+    ed.timeout.setSpecialValueText("search once")
+    ed.onfail = QComboBox()
+    ed.onfail.addItem("Continue with next step", "continue")
+    ed.onfail.addItem("Stop the macro", "stop")
+    ed.onfail.addItem("Goto label…", "goto")
+    ed.onfail.setCurrentIndex(max(0, ed.onfail.findData(p.get("on_fail", "continue"))))
+    ed.fail_label = QComboBox()
+    ed.fail_label.setEditable(True)
+    ed.fail_label.addItems(sorted(ctx.get("labels", [])))
+    ed.fail_label.setCurrentText(p.get("fail_label", ""))
+    ed.onfail.currentIndexChanged.connect(
+        lambda: ed.fail_label.setEnabled(ed.onfail.currentData() == "goto"))
+    ed.fail_label.setEnabled(ed.onfail.currentData() == "goto")
+    al.addWidget(QLabel("If found"), 0, 0)
+    al.addWidget(ed.then, 0, 1, 1, 3)
+    al.addWidget(QLabel("Offset"), 1, 0)
+    al.addWidget(ed.ox, 1, 1)
+    al.addWidget(ed.oy, 1, 2)
+    al.addWidget(QLabel("Random ±"), 2, 0)
+    al.addWidget(ed.rnd, 2, 1)
+    al.addWidget(QLabel("Wait up to"), 3, 0)
+    al.addWidget(ed.timeout, 3, 1)
+    al.addWidget(hint("keeps scanning until it appears"), 3, 2, 1, 2)
+    al.addWidget(QLabel("If not found"), 4, 0)
+    al.addWidget(ed.onfail, 4, 1)
+    al.addWidget(ed.fail_label, 4, 2, 1, 2)
+    return abox
+
+
+def find_action_params(ed) -> dict:
+    return dict(then=ed.then.currentData(), offset_x=ed.ox.value(), offset_y=ed.oy.value(),
+                random=ed.rnd.value(), timeout=ed.timeout.value(), on_fail=ed.onfail.currentData(),
+                fail_label=ed.fail_label.currentText().strip())
+
+
 class RegionBox(QGroupBox):
     """Desktop / monitor / custom region chooser shared by image + OCR editors."""
     def __init__(self, editor: Editor, p: dict, title="Search region"):
@@ -714,6 +763,39 @@ class ImageEditor(Editor):
         opt.addStretch(1)
         mf.addWidget(QLabel("Method"), 2, 0)
         mf.addLayout(opt, 2, 1)
+
+        rot = QHBoxLayout()
+        self.mode = QComboBox()
+        self.mode.addItem("Template (pixel exact, any image)", "template")
+        self.mode.addItem("Features (fast for any rotation, needs a detailed image)", "features")
+        self.mode.setToolTip("Template compares pixels and works for every image; rotation search makes it slower.\n"
+                             "Features matches distinctive points (corners, edges) so the image can be turned "
+                             "or skewed - needs an image with enough detail.")
+        self.mode.setCurrentIndex(max(0, self.mode.findData(p.get("match_mode", "template"))))
+        self.rot = QSpinBox()
+        self.rot.setRange(0, 180)
+        self.rot.setSuffix("°")
+        self.rot.setPrefix("± ")
+        self.rot.setValue(int(round(float(p.get("rotation", 0) or 0))))
+        self.rot.setToolTip("Search for the image turned up to this many degrees either way (0 = upright only, "
+                            "180 = any angle). Template mode tolerates about ±10° even at 0.")
+        self.persp = QCheckBox("Perspective / skew")
+        self.persp.setToolTip("Features mode: also find the image when it is viewed at an angle (trapezoid)")
+        self.persp.setChecked(bool(p.get("perspective")))
+        self.detail = QCheckBox("Detail check (reject look-alikes)")
+        self.detail.setToolTip("Compares every part of the image, not just the overall look, so a button or "
+                               "icon with a different letter/number/symbol is NOT accepted. Recommended.")
+        self.detail.setChecked(bool(p.get("detail_check", True)))
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        rot.addWidget(self.mode)
+        rot.addWidget(QLabel("Rotation"))
+        rot.addWidget(self.rot)
+        rot.addWidget(self.persp)
+        rot.addStretch(1)
+        mf.addWidget(QLabel("Mode"), 3, 0)
+        mf.addLayout(rot, 3, 1)
+        mf.addWidget(self.detail, 4, 1)
+        self.persp.setEnabled(self.mode.currentData() == "features")
         root.addWidget(mbox)
 
         # ---- region -------------------------------------------------------------
@@ -732,44 +814,7 @@ class ImageEditor(Editor):
                               "'Click found image' to click it."), 1)
             root.addWidget(cbox)
         else:
-            abox = QGroupBox("When found / not found")
-            al = QGridLayout(abox)
-            self.then = QComboBox()
-            for v, t in [("none", "Do nothing (just remember position)"), ("move", "Move mouse to it"),
-                         ("left", "Left click it"), ("right", "Right click it"), ("middle", "Middle click it"),
-                         ("double", "Double click it")]:
-                self.then.addItem(t, v)
-            self.then.setCurrentIndex(max(0, self.then.findData(p.get("then", "left"))))
-            self.ox = spin(-5000, 5000, p.get("offset_x", 0), " px")
-            self.oy = spin(-5000, 5000, p.get("offset_y", 0), " px")
-            self.rnd = spin(0, 500, p.get("random", 0), " px")
-            self.timeout = spin(0, 3_600_000, p.get("timeout", 0), " ms", 500)
-            self.timeout.setSpecialValueText("search once")
-            self.onfail = QComboBox()
-            self.onfail.addItem("Continue with next step", "continue")
-            self.onfail.addItem("Stop the macro", "stop")
-            self.onfail.addItem("Goto label…", "goto")
-            self.onfail.setCurrentIndex(max(0, self.onfail.findData(p.get("on_fail", "continue"))))
-            self.fail_label = QComboBox()
-            self.fail_label.setEditable(True)
-            self.fail_label.addItems(sorted(ctx.get("labels", [])))
-            self.fail_label.setCurrentText(p.get("fail_label", ""))
-            self.onfail.currentIndexChanged.connect(
-                lambda: self.fail_label.setEnabled(self.onfail.currentData() == "goto"))
-            self.fail_label.setEnabled(self.onfail.currentData() == "goto")
-            al.addWidget(QLabel("If found"), 0, 0)
-            al.addWidget(self.then, 0, 1, 1, 3)
-            al.addWidget(QLabel("Offset"), 1, 0)
-            al.addWidget(self.ox, 1, 1)
-            al.addWidget(self.oy, 1, 2)
-            al.addWidget(QLabel("Random ±"), 2, 0)
-            al.addWidget(self.rnd, 2, 1)
-            al.addWidget(QLabel("Wait up to"), 3, 0)
-            al.addWidget(self.timeout, 3, 1)
-            al.addWidget(hint("keeps scanning until it appears"), 3, 2, 1, 2)
-            al.addWidget(QLabel("If not found"), 4, 0)
-            al.addWidget(self.onfail, 4, 1)
-            al.addWidget(self.fail_label, 4, 2, 1, 2)
+            abox = build_find_actions(self, p, ctx)
             root.addWidget(abox)
 
         # ---- test ---------------------------------------------------------------
@@ -791,6 +836,14 @@ class ImageEditor(Editor):
         self._refresh_preview()
 
     # ---- helpers ---------------------------------------------------------------
+    def _mode_changed(self):
+        feat = self.mode.currentData() == "features"
+        self.persp.setEnabled(feat)
+        if feat and self.rot.value() == 0:
+            self.rot.setValue(180)
+        if not feat:
+            self.persp.setChecked(False)
+
     def _tol_text(self, v):
         self.tol_l.setText(f"{v}%  (min. confidence {vision.tolerance_to_threshold(v) * 100:.0f}%)")
 
@@ -941,14 +994,14 @@ class ImageEditor(Editor):
         p.update(shape=self.shape.currentData(), scale_min=round(self.smin.value(), 2),
                  scale_max=round(self.smax.value(), 2), scale_step=round(self.sstep.value(), 2),
                  tolerance=self.tol.value(), method=self.method.currentData(), grayscale=self.gray.isChecked(),
-                 color_check=self.ccheck.isChecked())
+                 color_check=self.ccheck.isChecked(), match_mode=self.mode.currentData(),
+                 rotation=self.rot.value(), perspective=self.persp.isChecked() and self.mode.currentData() == "features",
+                 detail_check=self.detail.isChecked())
         self.region.apply(p)
         if self.step.type == T.IF_IMAGE:
             p["negate"] = self.cond.currentIndex() == 1
         else:
-            p.update(then=self.then.currentData(), offset_x=self.ox.value(), offset_y=self.oy.value(),
-                     random=self.rnd.value(), timeout=self.timeout.value(), on_fail=self.onfail.currentData(),
-                     fail_label=self.fail_label.currentText().strip())
+            p.update(find_action_params(self))
         return p
 
 
@@ -964,7 +1017,7 @@ def conf_color(conf: float, threshold: float) -> str:
 
 
 class AutoFindWorker(QThread):
-    progress = Signal(int, int, float, object)
+    progress = Signal(int, int, str, object)
     done = Signal(object)          # AutoFindReport or Exception
 
     def __init__(self, hay, origin, tpl, mask, params):
@@ -1122,17 +1175,17 @@ class AutoFindDialog(QDialog):
         self.big.setText(f"{conf * 100:.1f}%")
         self.big.setStyleSheet(f"font-size: 20pt; font-weight: 700; color:{color};")
 
-    def _progress(self, i, n, scale, best):
+    def _progress(self, i, n, label, best):
         self.scan_bar.setRange(0, n)
         self.scan_bar.setValue(i)
         if best is None:
-            self.status.setText(f"Scale {scale:.2f}x  ({i}/{n})")
+            self.status.setText(f"Trying {label}  ({i}/{n})")
             return
         color = conf_color(best.confidence, self.threshold)
         self._set_meter(best.confidence, color)
-        self.status.setText(f"Scale {scale:.2f}x  ({i}/{n}) – best so far at ({best.x}, {best.y}) "
-                            f"@ {best.scale:.2f}x")
-        self._highlight(best, color, f"{best.confidence * 100:.1f}% @ {best.scale:.2f}x")
+        self.status.setText(f"Trying {label}  ({i}/{n}) – best so far at ({best.x}, {best.y}) "
+                            f"@ {_pose(best)}")
+        self._highlight(best, color, f"{best.confidence * 100:.1f}% @ {_pose(best)}")
 
     def _error(self, msg):
         self.big.setText("Error")
@@ -1151,8 +1204,10 @@ class AutoFindDialog(QDialog):
         self.table.setRowCount(len(rep.candidates))
         for r, c in enumerate(rep.candidates):
             ok = c.confidence >= self.threshold and c.color_ok
-            vals = [str(r + 1), f"{c.confidence * 100:.1f}%", f"{c.scale:.2f}x", f"({c.x}, {c.y}, {c.w}×{c.h})",
-                    ("MATCH" if ok else "below threshold" if c.color_ok else "colour differs")]
+            why = "MATCH" if ok else "colour differs" if not c.color_ok else (
+                "look-alike (details differ)" if c.detail is not None and c.detail < 0.6 and c.overall >= self.threshold
+                else "below threshold")
+            vals = [str(r + 1), f"{c.confidence * 100:.1f}%", _pose(c), f"({c.x}, {c.y}, {c.w}×{c.h})", why]
             for col, t in enumerate(vals):
                 it = QTableWidgetItem(t)
                 if col in (1, 4):
@@ -1180,7 +1235,7 @@ class AutoFindDialog(QDialog):
                          "to be reliable, so nothing is suggested.")
             self.verdict.setObjectName("OkPanel" if rep.verdict in ("great", "ok") else "ErrorPanel")
             self.verdict.setText(text)
-            self._highlight(best, color, f"BEST {best.confidence * 100:.1f}% @ {best.scale:.2f}x")
+            self._highlight(best, color, f"BEST {best.confidence * 100:.1f}% @ {_pose(best)}")
             if self.overlay:
                 self.overlay.finish(6000)
                 self.overlay = None
@@ -1199,7 +1254,7 @@ class AutoFindDialog(QDialog):
         c = self.report.candidates[rows[0].row()]
         color = conf_color(c.confidence, self.threshold) if c.color_ok else "#ff5c5c"
         ov = HighlightOverlay(c.rect, self.p.get("shape", "rect"),
-                              f"#{rows[0].row() + 1}  {c.confidence * 100:.1f}% @ {c.scale:.2f}x", color, 2500)
+                              f"#{rows[0].row() + 1}  {c.confidence * 100:.1f}% @ {_pose(c)}", color, 2500)
         ov.show()
 
     def _apply(self, lock_scale):
@@ -1212,7 +1267,7 @@ class AutoFindDialog(QDialog):
             a["scale_min"] = round(max(0.1, rep.best.scale - 0.1), 2)
             a["scale_max"] = round(rep.best.scale + 0.1, 2)
         self.applied = a
-        self.summary = (f"Auto-Find: best {rep.best.confidence * 100:.1f}% @ {rep.best.scale:.2f}x → "
+        self.summary = (f"Auto-Find: best {rep.best.confidence * 100:.1f}% @ {_pose(rep.best)} → "
                         f"tolerance {a['tolerance']}%" + (f", scale {a['scale_min']:.2f}–{a['scale_max']:.2f}x"
                                                           if lock_scale else ""))
         self.accept()
@@ -1228,53 +1283,137 @@ class AutoFindDialog(QDialog):
         super().done(r)
 
 
+def _pose(c) -> str:
+    """'1.25x' or '1.25x 30°' for a candidate."""
+    a = float(getattr(c, "angle", 0.0) or 0.0)
+    return f"{c.scale:.2f}x" + (f" {a:+.0f}°" if abs(a) >= 1 else "")
+
+
 def html_escape(t: str) -> str:
     import html
     return html.escape(t)
 
 
-class IfTextEditor(Editor):
+class TextEditor(Editor):
+    """If text found / Search for text (OCR). Finds the words on screen and can click them."""
     def __init__(self, step, ctx, parent=None):
-        super().__init__(step, ctx, parent)
-        self.cond = QComboBox()
-        self.cond.addItems(["text FOUND", "text NOT found"])
-        self.cond.setCurrentIndex(1 if self.p.get("negate") else 0)
-        self.text = QLineEdit(self.p.get("text", ""))
+        super().__init__(step, ctx, parent, use_form=False)
+        p = self.p
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        tbox = QGroupBox("Text to find")
+        f = QFormLayout(tbox)
+        f.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        if step.type == T.IF_TEXT:
+            self.cond = QComboBox()
+            self.cond.addItems(["text FOUND", "text NOT found"])
+            self.cond.setCurrentIndex(1 if p.get("negate") else 0)
+            f.addRow("If", self.cond)
+        self.text = QLineEdit(p.get("text", ""))
+        self.text.setPlaceholderText("e.g. LOGAN  or  Start Game")
+        f.addRow("Text", self.text)
+        row = QHBoxLayout()
+        self.whole = QCheckBox("Whole words only")
+        self.whole.setToolTip("LOGAN matches the word LOGAN but never SLOGAN or LOGANS")
+        self.whole.setChecked(bool(p.get("whole_word", True)))
         self.case = QCheckBox("Case sensitive")
-        self.case.setChecked(bool(self.p.get("case")))
-        self.region = RegionBox(self, self.p, "Read text in")
+        self.case.setChecked(bool(p.get("case")))
+        self.look = QCheckBox("Treat O/0, I/1/l, S/5, B/8 as equal")
+        self.look.setToolTip("Helps when the OCR misreads a stylised font - but then L0GAN (zero) also "
+                             "counts as LOGAN. Off = every character must match.")
+        self.look.setChecked(bool(p.get("lookalikes")))
+        for w in (self.whole, self.case, self.look):
+            row.addWidget(w)
+        row.addStretch(1)
+        f.addRow("", row)
+        row2 = QHBoxLayout()
+        self.sim = QSpinBox()
+        self.sim.setRange(50, 100)
+        self.sim.setSuffix(" %")
+        self.sim.setValue(int(p.get("similarity", 100)))
+        self.sim.setToolTip("100% = exact text (recommended). Lower only if the OCR keeps misreading one "
+                            "letter - at 80% 'LOGAN' would also accept 'LOGIN' or 'HOGAN'.")
+        self.minc = QSpinBox()
+        self.minc.setRange(0, 99)
+        self.minc.setSuffix(" %")
+        self.minc.setSpecialValueText("any")
+        self.minc.setValue(int(p.get("min_conf", 0) or 0))
+        self.minc.setToolTip("Ignore words the OCR itself is unsure about")
+        self.occ = QSpinBox()
+        self.occ.setRange(1, 99)
+        self.occ.setValue(int(p.get("occurrence", 1) or 1))
+        self.occ.setToolTip("If the text appears several times: 1 = first in reading order "
+                            "(top to bottom, left to right)")
+        row2.addWidget(QLabel("Similarity"))
+        row2.addWidget(self.sim)
+        row2.addWidget(QLabel("  Min OCR conf."))
+        row2.addWidget(self.minc)
+        row2.addWidget(QLabel("  Use match #"))
+        row2.addWidget(self.occ)
+        row2.addStretch(1)
+        f.addRow("Strictness", row2)
+        f.addRow("", hint("Defaults are strict: the exact words must be read, so text in the same font "
+                          "with different content (LOGIN, HOGAN, SLOGAN…) is never clicked. Needs Tesseract "
+                          "(+ pytesseract) or easyocr. Everything read is stored in $ocr_text."))
+        root.addWidget(tbox)
+        self.region = RegionBox(self, p, "Read text in")
+        root.addWidget(self.region)
+        if step.type == T.FIND_TEXT:
+            root.addWidget(build_find_actions(self, p, ctx))
+        trow = QHBoxLayout()
+        tb = QPushButton(tool_icon("test", 18), "  Test")
+        tb.setObjectName("Primary")
+        tb.setToolTip("Read the screen now and highlight where the text is")
+        tb.clicked.connect(self._test)
         self.result = QLabel("")
         self.result.setWordWrap(True)
-        test = QPushButton(tool_icon("test", 18), " Test OCR")
-        test.clicked.connect(self._test)
-        self.form.addRow("If", self.cond)
-        self.form.addRow("Text", self.text)
-        self.form.addRow("", self.case)
-        self.form.addRow(self.region)
-        tr = QHBoxLayout()
-        tr.addWidget(test)
-        tr.addWidget(self.result, 1)
-        self.form.addRow(tr)
-        self.form.addRow(hint("Needs Tesseract (+ pytesseract) or easyocr. The text read is stored in $ocr_text."))
+        trow.addWidget(tb)
+        trow.addWidget(self.result, 1)
+        root.addLayout(trow)
+        root.addStretch(1)
 
     def _test(self):
         p = self.params()
+        if not p.get("text", "").strip():
+            self.result.setText("Enter the text to look for.")
+            return
+        st = self.ctx["settings"]
         try:
             with hidden_windows():
-                text = vision.ocr_region(vision.resolve_region(p), self.ctx["settings"].get("ocr_engine", "auto"),
-                                         self.ctx["settings"].get("tesseract_cmd", ""))
-            self.result.setText("Read: " + " ".join(text.split())[:300])
+                res = vision.find_text(p, st.get("ocr_engine", "auto"), st.get("tesseract_cmd", ""))
+            flash_match(res, duration_ms=2000)
+            text = res.summary()
+            if not res.found:
+                text += "\nRead: " + " ".join(res.ocr_text.split())[:240]
+            self.result.setText(text)
+            self.result.setStyleSheet(f"color: {'#3ddc84' if res.found else '#ffb347'}; font-weight:600")
+            main = self.ctx.get("main")
+            if main is not None:
+                main.log_message("match", f"Test text {p.get('text')!r}: {res.summary()}")
         except Exception as e:
-            self.result.setText(str(e))
+            self.result.setText(f"Error: {e}")
+            self.result.setStyleSheet("color:#ff5c5c")
 
     def validate(self):
         if not self.text.text().strip():
             return "Enter the text to look for."
+        if self.region.r_reg.isChecked() and (self.region.rw.value() <= 0 or self.region.rh.value() <= 0):
+            return "Draw the custom region (it has zero size)."
+        if self.step.type == T.FIND_TEXT and self.onfail.currentData() == "goto" \
+                and not self.fail_label.currentText().strip():
+            return "Choose the label to jump to when the text is not found."
 
     def params(self):
-        self.p.update(text=self.text.text(), negate=self.cond.currentIndex() == 1, case=self.case.isChecked())
-        self.region.apply(self.p)
-        return self.p
+        p = self.p
+        p.update(text=self.text.text(), case=self.case.isChecked(), whole_word=self.whole.isChecked(),
+                 lookalikes=self.look.isChecked(), similarity=self.sim.value(), min_conf=self.minc.value(),
+                 occurrence=self.occ.value())
+        self.region.apply(p)
+        if self.step.type == T.IF_TEXT:
+            p["negate"] = self.cond.currentIndex() == 1
+        else:
+            p.update(find_action_params(self))
+        return p
 
 
 class RepeatEditor(Editor):
@@ -1329,7 +1468,7 @@ EDITORS = {
     T.MOUSE: MouseEditor, T.CLICK_MATCH: ClickMatchEditor, T.KEY: KeyEditor, T.TYPE: TypeEditor,
     T.WAIT: WaitEditor, T.RANDOM_WAIT: RandomWaitEditor, T.LABEL: LabelEditor, T.GOTO: LabelEditor,
     T.SET_VAR: SetVarEditor, T.IF_VAR: IfVarEditor, T.IF_PIXEL: IfPixelEditor, T.IF_IMAGE: ImageEditor,
-    T.FIND_IMAGE: ImageEditor, T.IF_TEXT: IfTextEditor, T.REPEAT: RepeatEditor, T.LOG: LogEditor,
+    T.FIND_IMAGE: ImageEditor, T.IF_TEXT: TextEditor, T.FIND_TEXT: TextEditor, T.REPEAT: RepeatEditor, T.LOG: LogEditor,
     T.COMMENT: CommentEditor,
 }
 
@@ -1371,7 +1510,8 @@ class StepDialog(QDialog):
         bb.accepted.connect(self._ok)
         bb.rejected.connect(self.reject)
         v.addWidget(bb)
-        self.setMinimumWidth(720 if step.type in (T.IF_IMAGE, T.FIND_IMAGE) else 520)
+        self.setMinimumWidth(720 if step.type in (T.IF_IMAGE, T.FIND_IMAGE) else
+                             680 if step.type in (T.IF_TEXT, T.FIND_TEXT) else 520)
 
     def _ok(self):
         err = self.editor.validate()

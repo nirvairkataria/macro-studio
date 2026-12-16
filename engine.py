@@ -406,6 +406,18 @@ class PlaybackEngine(QThread):
                 self.match_found.emit(res)
         return res
 
+    def _text_search(self, i: int, s: Step) -> vision.MatchResult:
+        res = vision.find_text(s.params, self.settings.get("ocr_engine", "auto"),
+                               self.settings.get("tesseract_cmd", ""), stop_event=self._stop)
+        self.vars["ocr_text"] = " ".join(res.ocr_text.split())[:200]
+        self.log.emit("match", f"L{i + 1} text {s.params.get('text', '')!r}: {res.summary()}")
+        self._set_match_vars(res)
+        if res.found:
+            self.last_match = res
+            if self.settings.get("highlight_matches", True):
+                self.match_found.emit(res)
+        return res
+
     def _match_point(self, offset_x=0, offset_y=0, radius=0):
         m = self.last_match
         x, y = m.cx + int(offset_x), m.cy + int(offset_y)
@@ -443,18 +455,8 @@ class PlaybackEngine(QThread):
             res = self._image_search(i, s)
             return (not res.found) if p.get("negate") else res.found
         if s.type == T.IF_TEXT:
-            rect = vision.resolve_region(p)
-            text = vision.ocr_region(rect, self.settings.get("ocr_engine", "auto"),
-                                     self.settings.get("tesseract_cmd", ""))
-            self.vars["ocr_text"] = " ".join(text.split())[:200]
-            self._emit_vars()
-            needle = str(p.get("text", ""))
-            hay = text
-            if not p.get("case"):
-                needle, hay = needle.lower(), hay.lower()
-            found = needle in hay
-            self._info(f"L{i + 1} OCR read: {self.vars['ocr_text']!r} → {'found' if found else 'not found'}")
-            return (not found) if p.get("negate") else found
+            res = self._text_search(i, s)
+            return (not res.found) if p.get("negate") else res.found
         return False
 
     # ---- main loop -----------------------------------------------------
@@ -513,7 +515,7 @@ class PlaybackEngine(QThread):
                 self._step_token.wait()
                 self._check()
             else:
-                slow = s.type in (T.WAIT, T.RANDOM_WAIT, T.FIND_IMAGE, T.IF_IMAGE, T.IF_TEXT, T.TYPE)
+                slow = s.type in (T.WAIT, T.RANDOM_WAIT, T.FIND_IMAGE, T.FIND_TEXT, T.IF_IMAGE, T.IF_TEXT, T.TYPE)
                 self._emit_line(pc, force=slow)
             counter += 1
             if counter % 2000 == 0:
@@ -560,12 +562,13 @@ class PlaybackEngine(QThread):
             elif t == T.STOP:
                 self._info(f"L{pc + 1} STOP")
                 return True
-            elif t == T.FIND_IMAGE:
+            elif t in (T.FIND_IMAGE, T.FIND_TEXT):
                 res = self._find_image(pc, s)
                 if not res.found:
                     of = p.get("on_fail", "continue")
                     if of == "stop":
-                        self.log.emit("warn", f"L{pc + 1} image not found → stopping macro")
+                        what = "text" if t == T.FIND_TEXT else "image"
+                        self.log.emit("warn", f"L{pc + 1} {what} not found → stopping macro")
                         return True
                     if of == "goto":
                         target = st.labels[str(p.get("fail_label", "")).strip()]
@@ -595,8 +598,9 @@ class PlaybackEngine(QThread):
         timeout = int(p.get("timeout", 0) or 0)
         deadline = time.perf_counter() + timeout / 1000.0
         interval = int(self.settings.get("search_interval_ms", 100) or 100)
+        search = self._text_search if s.type == T.FIND_TEXT else self._image_search
         while True:
-            res = self._image_search(i, s)
+            res = search(i, s)
             if res.found or time.perf_counter() >= deadline:
                 break
             self.sleep(interval, scaled=False)
@@ -687,7 +691,7 @@ class PlaybackEngine(QThread):
         if s.type in IF_TYPES:
             r = self.eval_condition(i, s)
             self.log.emit("ok" if r else "warn", f"Test L{i + 1}: condition is {'TRUE' if r else 'FALSE'}")
-        elif s.type == T.FIND_IMAGE:
+        elif s.type in (T.FIND_IMAGE, T.FIND_TEXT):
             res = self._find_image(i, s)
             self.log.emit("ok" if res.found else "warn", f"Test L{i + 1}: {res.summary()}")
         elif s.type in (T.GOTO, T.LABEL, T.ELSE, T.ENDIF, T.REPEAT, T.END_REPEAT, T.BREAK, T.STOP, T.COMMENT):

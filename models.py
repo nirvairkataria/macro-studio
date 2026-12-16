@@ -39,6 +39,7 @@ class T:
     IF_IMAGE = "if_image"
     IF_TEXT = "if_text"          # OCR
     FIND_IMAGE = "find_image"    # "Search for image" (optionally wait + click)
+    FIND_TEXT = "find_text"      # "Search for text" (OCR, optionally wait + click)
     ELSE = "else"
     ENDIF = "endif"
     REPEAT = "repeat"
@@ -81,6 +82,7 @@ STEP_INFO: dict[str, dict] = {
     T.IF_IMAGE:    dict(name="If image",         cat="Image",    color="#ff6b9a", glyph="🖼"),
     T.IF_TEXT:     dict(name="If text (OCR)",    cat="Image",    color="#ff6b9a", glyph="Ⓣ"),
     T.FIND_IMAGE:  dict(name="Search for image", cat="Image",    color="#ff6b9a", glyph="🔍"),
+    T.FIND_TEXT:   dict(name="Search for text",  cat="Image",    color="#ff6b9a", glyph="Ⓐ"),
     T.ELSE:        dict(name="Else",             cat="Logic",    color="#ff9f43", glyph="⑂"),
     T.ENDIF:       dict(name="End if",           cat="Logic",    color="#ff9f43", glyph="⏎"),
     T.REPEAT:      dict(name="Repeat",           cat="Logic",    color="#22c3c3", glyph="↻"),
@@ -103,10 +105,19 @@ def image_defaults() -> dict:
         method="ccoeff",        # ccoeff | sqdiff
         grayscale=False,
         color_check=False,      # extra mean-colour check inside the mask
+        detail_check=True,      # local-detail verification: rejects look-alikes (different letter/number)
+        rotation=0,             # search rotations within +-N degrees (0 = upright only)
+        match_mode="template",  # template (pixel-accurate) | features (SIFT: any rotation, perspective)
+        perspective=False,      # features mode: allow skew / perspective distortion
         region_mode="desktop",  # desktop | monitor | region
         monitor=1,
         region=[0, 0, 0, 0],
     )
+
+
+def text_defaults() -> dict:
+    return dict(text="", case=False, whole_word=True, similarity=100, lookalikes=False, min_conf=0,
+                occurrence=1, region_mode="desktop", monitor=1, region=[0, 0, 0, 0])
 
 
 def default_params(step_type: str) -> dict:
@@ -139,8 +150,12 @@ def default_params(step_type: str) -> dict:
         d.update(then="left", offset_x=0, offset_y=0, random=0, timeout=0,
                  on_fail="continue", fail_label="")
     elif step_type == T.IF_TEXT:
-        d = dict(text="", negate=False, case=False, region_mode="desktop", monitor=1,
-                 region=[0, 0, 0, 0])
+        d = text_defaults()
+        d["negate"] = False
+    elif step_type == T.FIND_TEXT:
+        d = text_defaults()
+        d.update(then="left", offset_x=0, offset_y=0, random=0, timeout=0,
+                 on_fail="continue", fail_label="")
     elif step_type == T.REPEAT:
         d = dict(count=10)   # -1 = infinite
     elif step_type == T.LOG:
@@ -393,10 +408,12 @@ def analyze(steps: list[Step]) -> Structure:
         target = None
         if s.type == T.GOTO:
             target = str(s.params.get("name", "")).strip()
-        elif s.type == T.FIND_IMAGE and s.params.get("on_fail") == "goto":
+        elif s.type in (T.FIND_IMAGE, T.FIND_TEXT) and s.params.get("on_fail") == "goto":
             target = str(s.params.get("fail_label", "")).strip()
         if target is not None and target not in labels:
             errors.setdefault(i, f"Unknown label '{target}'")
         if s.type in IMAGE_TYPES and not s.params.get("template"):
-            errors.setdefault(i, "No image captured / imported")
+            errors.setdefault(i, "No image yet - double-click the step to capture it")
+        if s.type in (T.IF_TEXT, T.FIND_TEXT) and not str(s.params.get("text", "")).strip():
+            errors.setdefault(i, "No text to look for")
     return Structure(depth, errors, labels, if_map, else_map, rep_end, end_rep, break_end)
