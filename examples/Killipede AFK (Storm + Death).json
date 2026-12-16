@@ -1,0 +1,2105 @@
+{
+  "app": "Macro Studio",
+  "format": 1,
+  "name": "Killipede AFK (Storm + Death)",
+  "assets": "Killipede AFK (Storm + Death)_assets",
+  "steps": [
+    {
+      "type": "comment",
+      "params": {
+        "text": "====== Killipede AFK farm - Storm + Death (two Wizard101 windows) ======"
+      }
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "SETUP (once):  1) Put both game windows side by side (they must not overlap)."
+      }
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "2) Double-click every image step and Capture its card / icon (the file name is kept)."
+      }
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "3) Set the TODO coordinates: potion buttons, the two wizard targets, the two \"neutral\" mouse spots."
+      }
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "4) Press Play: pick which window is Storm and which is Death (asked every time)."
+      }
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "Images: storm_hp_healthy death_hp_healthy spellbook enemy3 pass five_pip_lit stormblade deathblade"
+      }
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "mass_feint extract_insect tempest tempest_insect scarecrow scarecrow_insect  (.png)"
+      }
+    },
+    {
+      "type": "set_var",
+      "params": {
+        "name": "feinted",
+        "expr": "0"
+      }
+    },
+    {
+      "type": "set_var",
+      "params": {
+        "name": "turn",
+        "expr": "0"
+      }
+    },
+    {
+      "type": "set_var",
+      "params": {
+        "name": "feint_tries",
+        "expr": "0"
+      }
+    },
+    {
+      "type": "label",
+      "params": {
+        "name": "roam_loop"
+      }
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "---------- State 1: out of combat - stand still, potions, wait for a battle ----------"
+      }
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "storm_hp_healthy.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": true
+      },
+      "comment": "Storm HP globe looks healthy?"
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Storm",
+        "wait": 150
+      }
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "click",
+        "button": "left",
+        "x": 120,
+        "y": 1000,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Storm potion button"
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 1500
+      },
+      "comment": "TODO potion settle"
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "death_hp_healthy.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": true
+      },
+      "comment": "Death HP globe looks healthy?"
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Death",
+        "wait": 150
+      }
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "click",
+        "button": "left",
+        "x": 1080,
+        "y": 1000,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Death potion button"
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 1500
+      },
+      "comment": "TODO potion settle"
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "spellbook.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": false
+      },
+      "comment": "spellbook visible = out of combat"
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 1000
+      },
+      "comment": "TODO poll interval"
+    },
+    {
+      "type": "goto",
+      "params": {
+        "name": "roam_loop"
+      }
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "Spellbook gone. Loading screens and menus hide it too, so make sure it stays gone for 3 s."
+      }
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 3000
+      },
+      "comment": "TODO combat confirm time"
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "spellbook.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": false
+      }
+    },
+    {
+      "type": "goto",
+      "params": {
+        "name": "roam_loop"
+      }
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "---------- Battle started ----------"
+      }
+    },
+    {
+      "type": "log",
+      "params": {
+        "message": "Battle started"
+      }
+    },
+    {
+      "type": "set_var",
+      "params": {
+        "name": "feinted",
+        "expr": "0"
+      }
+    },
+    {
+      "type": "set_var",
+      "params": {
+        "name": "feint_tries",
+        "expr": "0"
+      }
+    },
+    {
+      "type": "set_var",
+      "params": {
+        "name": "turn",
+        "expr": "1"
+      }
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 1000
+      },
+      "comment": "TODO battle-start settle (+3 s above = 4 s): zoom-in done, late 3rd enemy joined"
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "none",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 30000,
+        "on_fail": "goto",
+        "fail_label": "roam_loop"
+      },
+      "comment": "wait for the first planning phase"
+    },
+    {
+      "type": "label",
+      "params": {
+        "name": "combat_loop"
+      }
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "---------- State 3 start of every planning phase: battle over? ----------"
+      }
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "spellbook.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": false
+      }
+    },
+    {
+      "type": "log",
+      "params": {
+        "message": "Battle over"
+      }
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 2000
+      },
+      "comment": "TODO post-battle settle"
+    },
+    {
+      "type": "goto",
+      "params": {
+        "name": "roam_loop"
+      }
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "---------- Monstrology first: enchant every attack card with every Extract Insect ----------"
+      }
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Storm",
+        "wait": 150
+      }
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 900,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Storm neutral spot (off the cards, inside Storm's window)"
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 300
+      }
+    },
+    {
+      "type": "repeat",
+      "params": {
+        "count": 7
+      }
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "extract_insect.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": true
+      }
+    },
+    {
+      "type": "break",
+      "params": {}
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "tempest.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": true
+      },
+      "comment": "plain (not yet enchanted) Tempest"
+    },
+    {
+      "type": "break",
+      "params": {}
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "extract_insect.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 400
+      },
+      "comment": "TODO click delay"
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "tempest.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 900,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Storm neutral spot"
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 700
+      },
+      "comment": "TODO hand re-sort"
+    },
+    {
+      "type": "end_repeat",
+      "params": {}
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Death",
+        "wait": 150
+      }
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 1860,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Death neutral spot (off the cards, inside Death's window)"
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 300
+      }
+    },
+    {
+      "type": "repeat",
+      "params": {
+        "count": 7
+      }
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "extract_insect.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": true
+      }
+    },
+    {
+      "type": "break",
+      "params": {}
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "scarecrow.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": true
+      },
+      "comment": "plain Scarecrow (Rank 15+)"
+    },
+    {
+      "type": "break",
+      "params": {}
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "extract_insect.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 400
+      },
+      "comment": "TODO click delay"
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "scarecrow.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 1860,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Death neutral spot"
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 700
+      },
+      "comment": "TODO hand re-sort"
+    },
+    {
+      "type": "end_repeat",
+      "params": {}
+    },
+    {
+      "type": "if_var",
+      "params": {
+        "name": "turn",
+        "op": "==",
+        "value": "1"
+      }
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "---------- State 2: turn 1 (once per battle) ----------"
+      }
+    },
+    {
+      "type": "set_var",
+      "params": {
+        "name": "turn",
+        "expr": "2"
+      }
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "enemy3.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": false
+      },
+      "comment": "3rd enemy present (narrow the region to slot 3)"
+    },
+    {
+      "type": "log",
+      "params": {
+        "message": "Turn 1: 3+ enemies - Mass Feint + Stormblade"
+      }
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Death",
+        "wait": 150
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "mass_feint.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      },
+      "comment": "AoE - one click"
+    },
+    {
+      "type": "set_var",
+      "params": {
+        "name": "feinted",
+        "expr": "$found"
+      }
+    },
+    {
+      "type": "if_var",
+      "params": {
+        "name": "found",
+        "op": "==",
+        "value": "0"
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      },
+      "comment": "no Mass Feint in hand"
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 1860,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Death neutral spot"
+    },
+    {
+      "type": "else",
+      "params": {}
+    },
+    {
+      "type": "log",
+      "params": {
+        "message": "Turn 1: 1-2 enemies - Deathblade + Stormblade, Mass Feint held"
+      }
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Death",
+        "wait": 150
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "deathblade.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      },
+      "comment": "single target - 2 clicks"
+    },
+    {
+      "type": "if_var",
+      "params": {
+        "name": "found",
+        "op": "==",
+        "value": "1"
+      }
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "click",
+        "button": "left",
+        "x": 1440,
+        "y": 760,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Death wizard on the circle (Death's window)"
+    },
+    {
+      "type": "else",
+      "params": {}
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 1860,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Death neutral spot"
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Storm",
+        "wait": 150
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "stormblade.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      },
+      "comment": "single target - 2 clicks"
+    },
+    {
+      "type": "if_var",
+      "params": {
+        "name": "found",
+        "op": "==",
+        "value": "1"
+      }
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "click",
+        "button": "left",
+        "x": 480,
+        "y": 760,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Storm wizard on the circle (Storm's window)"
+    },
+    {
+      "type": "else",
+      "params": {}
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 900,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Storm neutral spot"
+    },
+    {
+      "type": "else",
+      "params": {}
+    },
+    {
+      "type": "if_var",
+      "params": {
+        "name": "feinted",
+        "op": "==",
+        "value": "0"
+      }
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "---------- Late joiner: Death casts Mass Feint, Storm holds ----------"
+      }
+    },
+    {
+      "type": "log",
+      "params": {
+        "message": "Late Mass Feint"
+      }
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Storm",
+        "wait": 150
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      },
+      "comment": "or a backup blade + Storm target"
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 900,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Storm neutral spot"
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Death",
+        "wait": 150
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "mass_feint.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      },
+      "comment": "AoE - one click"
+    },
+    {
+      "type": "set_var",
+      "params": {
+        "name": "feinted",
+        "expr": "$found"
+      }
+    },
+    {
+      "type": "if_var",
+      "params": {
+        "name": "found",
+        "op": "==",
+        "value": "0"
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "set_var",
+      "params": {
+        "name": "feint_tries",
+        "expr": "$feint_tries + 1"
+      }
+    },
+    {
+      "type": "if_var",
+      "params": {
+        "name": "feint_tries",
+        "op": ">=",
+        "value": "2"
+      },
+      "comment": "TODO give up waiting for Mass Feint after this many rounds"
+    },
+    {
+      "type": "set_var",
+      "params": {
+        "name": "feinted",
+        "expr": "1"
+      }
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 1860,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Death neutral spot"
+    },
+    {
+      "type": "else",
+      "params": {}
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "five_pip_lit.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": false
+      },
+      "comment": "5 pips ready"
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "---------- Attack: enchanted Tempest (Storm), Scarecrow (Death, Rank 15+) ----------"
+      }
+    },
+    {
+      "type": "log",
+      "params": {
+        "message": "Attack"
+      }
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Storm",
+        "wait": 150
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "tempest_insect.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      },
+      "comment": "AoE - one click"
+    },
+    {
+      "type": "if_var",
+      "params": {
+        "name": "found",
+        "op": "==",
+        "value": "0"
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "tempest.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "if_var",
+      "params": {
+        "name": "found",
+        "op": "==",
+        "value": "0"
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 900,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Storm neutral spot"
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Death",
+        "wait": 150
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "scarecrow_insect.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      },
+      "comment": "AoE - one click"
+    },
+    {
+      "type": "if_var",
+      "params": {
+        "name": "found",
+        "op": "==",
+        "value": "0"
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "scarecrow.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "if_var",
+      "params": {
+        "name": "found",
+        "op": "==",
+        "value": "0"
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 1860,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Death neutral spot"
+    },
+    {
+      "type": "else",
+      "params": {}
+    },
+    {
+      "type": "log",
+      "params": {
+        "message": "Not 5 pips yet - both pass"
+      }
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Storm",
+        "wait": 150
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      },
+      "comment": "or a backup blade + Storm target"
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 900,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Storm neutral spot"
+    },
+    {
+      "type": "focus_window",
+      "params": {
+        "window": "Death",
+        "wait": 150
+      }
+    },
+    {
+      "type": "find_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Death",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "then": "left",
+        "offset_x": 0,
+        "offset_y": 0,
+        "random": 0,
+        "timeout": 0,
+        "on_fail": "continue",
+        "fail_label": ""
+      }
+    },
+    {
+      "type": "mouse",
+      "params": {
+        "action": "move",
+        "button": "left",
+        "x": 1860,
+        "y": 120,
+        "amount": 3,
+        "duration": 0
+      },
+      "comment": "TODO Death neutral spot"
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "---------- Round wait: instead of fixed waits, watch Storm's Pass button ----------"
+      }
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "1) the round starts: Pass disappears (max ~20 s)"
+      }
+    },
+    {
+      "type": "repeat",
+      "params": {
+        "count": 20
+      }
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": true
+      }
+    },
+    {
+      "type": "break",
+      "params": {}
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 1000
+      }
+    },
+    {
+      "type": "end_repeat",
+      "params": {}
+    },
+    {
+      "type": "comment",
+      "params": {
+        "text": "2) next planning phase (Pass back) or battle over (spellbook back), max ~90 s"
+      }
+    },
+    {
+      "type": "repeat",
+      "params": {
+        "count": 90
+      }
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "pass.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": false
+      }
+    },
+    {
+      "type": "break",
+      "params": {}
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "if_image",
+      "params": {
+        "template": "spellbook.png",
+        "shape": "rect",
+        "scale_min": 1.0,
+        "scale_max": 1.0,
+        "scale_step": 0.05,
+        "tolerance": 20,
+        "method": "ccoeff",
+        "grayscale": false,
+        "color_check": false,
+        "detail_check": true,
+        "rotation": 0,
+        "match_mode": "template",
+        "perspective": false,
+        "region_mode": "window",
+        "monitor": 1,
+        "region_window": "Storm",
+        "region": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "negate": false
+      }
+    },
+    {
+      "type": "break",
+      "params": {}
+    },
+    {
+      "type": "endif",
+      "params": {}
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 1000
+      }
+    },
+    {
+      "type": "end_repeat",
+      "params": {}
+    },
+    {
+      "type": "wait",
+      "params": {
+        "ms": 700
+      },
+      "comment": "TODO let the new hand finish dealing"
+    },
+    {
+      "type": "goto",
+      "params": {
+        "name": "combat_loop"
+      }
+    }
+  ]
+}

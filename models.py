@@ -48,6 +48,7 @@ class T:
     LOG = "log"
     STOP = "stop"
     COMMENT = "comment"
+    FOCUS_WINDOW = "focus_window"  # bring a named (bound) window to the front
 
 
 IF_TYPES = {T.IF_VAR, T.IF_PIXEL, T.IF_IMAGE, T.IF_TEXT}
@@ -91,6 +92,7 @@ STEP_INFO: dict[str, dict] = {
     T.LOG:         dict(name="Log message",      cat="Misc",     color="#9aa4b2", glyph="✎"),
     T.STOP:        dict(name="Stop macro",       cat="Misc",     color="#ff5c5c", glyph="■"),
     T.COMMENT:     dict(name="Comment",          cat="Misc",     color="#6b7686", glyph="#"),
+    T.FOCUS_WINDOW: dict(name="Focus window",    cat="Window",   color="#4ad0ff", glyph="❐"),
 }
 
 
@@ -109,15 +111,17 @@ def image_defaults() -> dict:
         rotation=0,             # search rotations within +-N degrees (0 = upright only)
         match_mode="template",  # template (pixel-accurate) | features (SIFT: any rotation, perspective)
         perspective=False,      # features mode: allow skew / perspective distortion
-        region_mode="desktop",  # desktop | monitor | region
+        region_mode="desktop",  # desktop | monitor | region | window
         monitor=1,
+        region_window="",       # region_mode "window": the named window to search in
         region=[0, 0, 0, 0],
     )
 
 
 def text_defaults() -> dict:
     return dict(text="", case=False, whole_word=True, similarity=100, lookalikes=False, min_conf=0,
-                occurrence=1, region_mode="desktop", monitor=1, region=[0, 0, 0, 0])
+                occurrence=1, region_mode="desktop", monitor=1, region=[0, 0, 0, 0],
+                region_window="")
 
 
 DEFAULT_FIND_TIMEOUT_MS = 120_000   # new "Search for image / text" steps wait up to 2 minutes for the target
@@ -178,6 +182,8 @@ def default_params(step_type: str) -> dict:
         d = dict(message="")
     elif step_type == T.COMMENT:
         d = dict(text="")
+    elif step_type == T.FOCUS_WINDOW:
+        d = dict(window="", wait=150)     # wait: ms to let the window come to the front
     else:
         d = {}
     return d
@@ -341,6 +347,20 @@ class Structure:
         return i, i
 
 
+def window_names(steps: list[Step]) -> list[str]:
+    """Named windows a macro uses (Focus window steps and 'Window' search regions), in order of appearance."""
+    out: list[str] = []
+    for s in steps:
+        n = ""
+        if s.type == T.FOCUS_WINDOW:
+            n = str(s.params.get("window", "")).strip()
+        elif s.params.get("region_mode") == "window":
+            n = str(s.params.get("region_window", "")).strip()
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
 def analyze(steps: list[Step]) -> Structure:
     n = len(steps)
     depth = [0] * n
@@ -432,4 +452,9 @@ def analyze(steps: list[Step]) -> Structure:
             errors.setdefault(i, "No image yet - double-click the step to capture it")
         if s.type in (T.IF_TEXT, T.FIND_TEXT) and not str(s.params.get("text", "")).strip():
             errors.setdefault(i, "No text to look for")
+        if s.type == T.FOCUS_WINDOW and not str(s.params.get("window", "")).strip():
+            errors.setdefault(i, "No window name")
+        if (s.type in IMAGE_TYPES | {T.IF_TEXT, T.FIND_TEXT} and s.params.get("region_mode") == "window"
+                and not str(s.params.get("region_window", "")).strip()):
+            errors.setdefault(i, "Search region 'Window' needs a window name")
     return Structure(depth, errors, labels, if_map, else_map, rep_end, end_rep, break_end)

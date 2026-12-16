@@ -669,9 +669,17 @@ class RegionBox(QGroupBox):
         self.r_desk = QRadioButton("Full virtual desktop")
         self.r_mon = QRadioButton("Monitor")
         self.r_reg = QRadioButton("Custom region")
+        self.r_win = QRadioButton("Window")
+        self.r_win.setToolTip("Only look inside one named window (chosen when you press Play) - needed when two "
+                              "game windows show the same thing")
         grp = QButtonGroup(self)
-        for r in (self.r_desk, self.r_mon, self.r_reg):
+        for r in (self.r_desk, self.r_mon, self.r_reg, self.r_win):
             grp.addButton(r)
+        self.win = QComboBox()
+        self.win.setEditable(True)
+        self.win.addItems(models_window_names(editor.ctx))
+        self.win.setCurrentText(p.get("region_window", "") or (self.win.itemText(0) if self.win.count() else ""))
+        self.win.lineEdit().setPlaceholderText("window name, e.g. Storm")
         self.mon = QComboBox()
         try:
             for i, m in enumerate(vision.monitors()[1:], 1):
@@ -688,7 +696,8 @@ class RegionBox(QGroupBox):
         draw = QPushButton(shape_icon("region"), " Draw on screen")
         draw.clicked.connect(self._draw)
         mode = p.get("region_mode", "desktop")
-        {"desktop": self.r_desk, "monitor": self.r_mon, "region": self.r_reg}.get(mode, self.r_desk).setChecked(True)
+        {"desktop": self.r_desk, "monitor": self.r_mon, "region": self.r_reg,
+         "window": self.r_win}.get(mode, self.r_desk).setChecked(True)
         g.addWidget(self.r_desk, 0, 0, 1, 2)
         g.addWidget(self.r_mon, 1, 0)
         g.addWidget(self.mon, 1, 1, 1, 4)
@@ -699,11 +708,14 @@ class RegionBox(QGroupBox):
         g.addWidget(self.rh, 2, 4)
         g.addWidget(draw, 3, 1, 1, 2)
         g.addWidget(hint("A smaller region = much faster searches."), 3, 3, 1, 2)
-        for r in (self.r_desk, self.r_mon, self.r_reg):
+        g.addWidget(self.r_win, 4, 0)
+        g.addWidget(self.win, 4, 1, 1, 4)
+        for r in (self.r_desk, self.r_mon, self.r_reg, self.r_win):
             r.toggled.connect(self._upd)
         self._upd()
 
     def _upd(self):
+        self.win.setEnabled(self.r_win.isChecked())
         self.mon.setEnabled(self.r_mon.isChecked())
         for s in (self.rx, self.ry, self.rw, self.rh):
             s.setEnabled(self.r_reg.isChecked())
@@ -719,7 +731,9 @@ class RegionBox(QGroupBox):
         self.editor.pick_point(got, mode="region")
 
     def apply(self, p: dict):
-        p["region_mode"] = "monitor" if self.r_mon.isChecked() else "region" if self.r_reg.isChecked() else "desktop"
+        p["region_mode"] = ("monitor" if self.r_mon.isChecked() else "region" if self.r_reg.isChecked() else
+                            "window" if self.r_win.isChecked() else "desktop")
+        p["region_window"] = self.win.currentText().strip()
         p["monitor"] = int(self.mon.currentData() or 1)
         p["region"] = [self.rx.value(), self.ry.value(), self.rw.value(), self.rh.value()]
 
@@ -949,7 +963,11 @@ class ImageEditor(Editor):
         def done(res):
             if not res or "image" not in res:
                 return
-            name = self.macro.unique_asset_name("capture")
+            cur = str(self.p.get("template", "") or "")
+            if cur and not os.path.exists(self.macro.asset_path(cur)):
+                name = cur           # the step already names its image (e.g. a macro template): keep that name
+            else:
+                name = self.macro.unique_asset_name("capture")
             vision.save_template(self.macro.assets_dir, name, res["image"], res["mask"])
             self.p["template"] = name
             self.p["shape"] = res.get("shape", shape)
@@ -1522,6 +1540,189 @@ class CommentEditor(Editor):
         return self.p
 
 
+WINDOW_COLORS = ["#4aa3ff", "#ff6b9a", "#ffcc4d", "#5fd4a0", "#b98cff", "#ff9f43"]
+
+
+def flash_window(name: str, idx: int = 0, ms: int = 2200):
+    """Outline a bound window on screen with its name, so you can see which window is which."""
+    import windows
+    try:
+        rect = windows.rect(name)
+    except windows.WindowError:
+        return None
+    ov = HighlightOverlay(rect, "rect", name, WINDOW_COLORS[idx % len(WINDOW_COLORS)], ms)
+    ov.show()
+    return ov
+
+
+class WindowsDialog(QDialog):
+    """Choose which real window each window name of the macro means (e.g. Storm = left game window).
+
+    Windows are remembered by their handle, which is unique per open window, so two copies of the same game
+    (same title, same program) are told apart reliably. Shown when Play is pressed, so you can confirm it."""
+
+    def __init__(self, names: list[str], settings, parent=None, start_text="Start"):
+        super().__init__(parent)
+        import windows
+        self.windows = windows
+        self.names = list(names)
+        self.settings = settings
+        self.setWindowTitle("Choose windows")
+        self.setMinimumWidth(640)
+        v = QVBoxLayout(self)
+        v.addWidget(hint("This macro controls several windows. For each name, press <b>Pick</b> and click on that "
+                         "window. Each window is outlined with its name so you can check them before starting."))
+        g = QGridLayout()
+        g.setColumnStretch(1, 1)
+        self.info: dict[str, QLabel] = {}
+        for r, n in enumerate(self.names):
+            name = QLabel(f"<b style='color:{WINDOW_COLORS[r % len(WINDOW_COLORS)]}'>{n}</b>")
+            info = QLabel()
+            info.setWordWrap(True)
+            info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            pick = QPushButton(tool_icon("pick", 18), " Pick")
+            pick.setToolTip(f"Click on the {n} window")
+            pick.clicked.connect(lambda _=False, n=n: self._pick(n))
+            show = QPushButton("Show")
+            show.setToolTip("Outline this window on screen")
+            show.clicked.connect(lambda _=False, n=n, r=r: flash_window(n, r))
+            g.addWidget(name, r, 0)
+            g.addWidget(info, r, 1)
+            g.addWidget(pick, r, 2)
+            g.addWidget(show, r, 3)
+            self.info[n] = info
+        v.addLayout(g)
+        row = QHBoxLayout()
+        if len(self.names) == 2:
+            sw = QPushButton(f"Swap {self.names[0]} ⇄ {self.names[1]}")
+            sw.clicked.connect(self._swap)
+            row.addWidget(sw)
+        row.addStretch(1)
+        v.addLayout(row)
+        self.ask = QCheckBox("Ask me every time I press Play")
+        self.ask.setChecked(bool(settings.get("ask_windows", True)))
+        v.addWidget(self.ask)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok = bb.button(QDialogButtonBox.Ok)
+        self.ok.setText(start_text)
+        bb.accepted.connect(self._accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self._refresh()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(150, self._flash_all)
+
+    def _flash_all(self):
+        for i, n in enumerate(self.names):
+            if self.windows.is_bound(n):
+                flash_window(n, i)
+
+    def _refresh(self):
+        for i, n in enumerate(self.names):
+            ok = self.windows.is_bound(n)
+            color = "#5fd38d" if ok else "#f0a35e"
+            self.info[n].setText(f"<span style='color:{color}'>{'●' if ok else '○'}</span> "
+                                 + self.windows.describe(n).replace("<", "&lt;"))
+        self.ok.setEnabled(all(self.windows.is_bound(n) for n in self.names))
+
+    def _pick(self, name):
+        sess = SnipSession("point", self)
+
+        def done(res):
+            if not res:
+                return
+            try:
+                hwnd = self.windows.window_at(*res["point"])
+            except self.windows.WindowError as e:
+                QMessageBox.warning(self, "Choose windows", str(e))
+                return
+            if not hwnd:
+                QMessageBox.warning(self, "Choose windows", "There is no window there.")
+                return
+            for other in self.names:
+                if other != name and self.windows.BOUND.get(other) == hwnd and self.windows.is_bound(other):
+                    if QMessageBox.question(self, "Choose windows", f"That window is already {other}. Use it for "
+                                            f"{name} instead (and un-choose {other})?") != QMessageBox.Yes:
+                        return
+                    self.windows.BOUND.pop(other, None)
+            self.windows.bind(name, hwnd)
+            self._refresh()
+            flash_window(name, self.names.index(name))
+        sess.finished.connect(done)
+        sess.start()
+        self._sess = sess
+
+    def _swap(self):
+        a, b = self.names[0], self.names[1]
+        ha, hb = self.windows.BOUND.get(a), self.windows.BOUND.get(b)
+        for n, h in ((a, hb), (b, ha)):
+            if h:
+                self.windows.bind(n, h)
+            else:
+                self.windows.BOUND.pop(n, None)
+        self._refresh()
+        self._flash_all()
+
+    def _accept(self):
+        self.settings["ask_windows"] = self.ask.isChecked()
+        try:
+            self.settings.save()
+        except AttributeError:
+            pass
+        self.accept()
+
+
+class FocusWindowEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        import windows
+        self.windows = windows
+        self.name = QComboBox()
+        self.name.setEditable(True)
+        known = models_window_names(ctx)
+        self.name.addItems(known)
+        self.name.setCurrentText(self.p.get("window", "") or (known[0] if known else "Window 1"))
+        self.wait = spin(0, 10000, self.p.get("wait", 150), " ms", 50)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        pick = QPushButton(tool_icon("pick", 18), " Choose window now…")
+        pick.clicked.connect(self._choose)
+        self.form.addRow("Window name", self.name)
+        self.form.addRow("Then wait", self.wait)
+        self.form.addRow("Chosen window", self.status)
+        self.form.addRow("", pick)
+        self.form.addRow("", hint("Brings that window to the front, like clicking its taskbar button. The name is "
+                                  "yours to choose (e.g. Storm). Which real window it means is chosen when you press "
+                                  "Play, so two copies of the same game are never mixed up. Image searches can be "
+                                  "limited to the same window: Search region → Window."))
+        self.name.currentTextChanged.connect(self._upd)
+        self._upd()
+
+    def _upd(self):
+        self.status.setText(self.windows.describe(self.name.currentText().strip()))
+
+    def _choose(self):
+        n = self.name.currentText().strip()
+        if n:
+            WindowsDialog([n], self.ctx.get("settings", {}), self, "OK").exec()
+            self._upd()
+
+    def validate(self):
+        return None if self.name.currentText().strip() else "Enter a window name, e.g. Storm"
+
+    def params(self):
+        self.p.update(window=self.name.currentText().strip(), wait=self.wait.value())
+        return self.p
+
+
+def models_window_names(ctx) -> list[str]:
+    from models import window_names
+    m = ctx.get("macro")
+    return window_names(m.steps) if m is not None else []
+
+
 class EmptyEditor(Editor):
     def __init__(self, step, ctx, parent=None):
         super().__init__(step, ctx, parent)
@@ -1533,7 +1734,7 @@ EDITORS = {
     T.WAIT: WaitEditor, T.RANDOM_WAIT: RandomWaitEditor, T.LABEL: LabelEditor, T.GOTO: LabelEditor,
     T.SET_VAR: SetVarEditor, T.IF_VAR: IfVarEditor, T.IF_PIXEL: IfPixelEditor, T.IF_IMAGE: ImageEditor,
     T.FIND_IMAGE: ImageEditor, T.IF_TEXT: TextEditor, T.FIND_TEXT: TextEditor, T.REPEAT: RepeatEditor, T.LOG: LogEditor,
-    T.COMMENT: CommentEditor,
+    T.COMMENT: CommentEditor, T.FOCUS_WINDOW: FocusWindowEditor,
 }
 
 

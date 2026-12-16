@@ -12,9 +12,10 @@ import time
 from PySide6.QtCore import (QAbstractTableModel, QByteArray, QMimeData, QModelIndex, QRect, QSize, Qt, QThread,
                             QTimer, Signal)
 from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QGuiApplication, QKeySequence, QPainter, QPen,
-                           QPixmap, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextFormat)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDockWidget, QDoubleSpinBox, QFileDialog, QFrame,
-                               QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+                           QPixmap, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument,
+                           QTextFormat)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDockWidget, QDoubleSpinBox, QFileDialog,
+                               QFrame, QHBoxLayout, QLineEdit, QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                                QPushButton, QSpinBox, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
                                QTableView, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QToolButton,
                                QVBoxLayout, QWidget)
@@ -30,7 +31,7 @@ from recorder import Recorder
 from settings import HOTKEY_LABELS, Settings
 from snipper import ScreenMapper, exclude_from_capture, flash_match
 from theme import ACCENT, BORDER, GREEN, MUTED, RED, YELLOW, step_icon, tool_icon
-from ui_dialogs import AutoFindDialog, SettingsDialog, StepDialog
+from ui_dialogs import AutoFindDialog, SettingsDialog, StepDialog, WindowsDialog
 
 MIME = "application/x-macrostudio-rows"
 CLIP_MIME = "application/x-macrostudio-steps"
@@ -78,7 +79,8 @@ MENU_IMAGE = [("Search for image (find + click)", T.FIND_IMAGE, {}), ("If image 
 MENU_LOGIC = [("If variable", T.IF_VAR, {}), ("Else", T.ELSE, {}), ("End if", T.ENDIF, {}), None,
               ("Repeat", T.REPEAT, {}), ("End repeat", T.END_REPEAT, {}), ("Break loop", T.BREAK, {}), None,
               ("Label", T.LABEL, {}), ("Goto label", T.GOTO, {}), ("Set variable", T.SET_VAR, {})]
-MENU_MISC = [("Comment", T.COMMENT, {}), ("Log message", T.LOG, {}), ("Stop macro", T.STOP, {})]
+MENU_MISC = [("Focus window", T.FOCUS_WINDOW, {}), None,
+             ("Comment", T.COMMENT, {}), ("Log message", T.LOG, {}), ("Stop macro", T.STOP, {})]
 ALL_MENUS = [("Mouse", "mouse", MENU_MOUSE), ("Text/Key", "key", MENU_KEY), ("Wait", "wait", MENU_WAIT),
              ("Image/OCR", "image", MENU_IMAGE), ("Logic", "logic", MENU_LOGIC), ("Misc", "misc", MENU_MISC)]
 
@@ -410,6 +412,8 @@ class CodeEditor(QPlainTextEdit):
         self.gutter = LineNumberArea(self)
         self.error_lines: dict[int, str] = {}
         self.current_line = -1
+        self.find_hits: list[tuple[int, int]] = []     # (start, end) of every Find match, highlighted
+        self.find_current = -1
         self.blockCountChanged.connect(self._upd_width)
         self.updateRequest.connect(self._upd_area)
         self.cursorPositionChanged.connect(self._extra)
@@ -479,6 +483,18 @@ class CodeEditor(QPlainTextEdit):
             c.select(QTextCursor.LineUnderCursor)
             s.cursor = c
             sels.append(s)
+        for k, (a, b_) in enumerate(self.find_hits[:5000]):
+            s = QTextEdit.ExtraSelection()
+            if k == self.find_current:
+                s.format.setBackground(QColor(255, 170, 40, 200))
+                s.format.setForeground(QColor("#10141a"))
+            else:
+                s.format.setBackground(QColor(255, 200, 60, 70))
+            c = QTextCursor(doc)
+            c.setPosition(a)
+            c.setPosition(b_, QTextCursor.KeepAnchor)
+            s.cursor = c
+            sels.append(s)
         if 0 <= self.current_line:
             b = doc.findBlockByNumber(self.current_line)
             if b.isValid():
@@ -509,6 +525,209 @@ class CodeEditor(QPlainTextEdit):
 # --------------------------------------------------------------------------- #
 #  Recording badge
 # --------------------------------------------------------------------------- #
+class FindBar(QWidget):
+    """Ctrl+F find / Ctrl+H replace for the Code View."""
+
+    def __init__(self, editor: "CodeEditor"):
+        super().__init__()
+        self.ed = editor
+        self.setObjectName("FindBar")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(6, 4, 6, 4)
+        v.setSpacing(4)
+        r1 = QHBoxLayout()
+        self.find = QLineEdit()
+        self.find.setPlaceholderText("Find  (Enter = next, Shift+Enter = previous)")
+        self.find.setClearButtonEnabled(True)
+        self.count = QLabel("")
+        self.count.setObjectName("Hint")
+        self.count.setMinimumWidth(90)
+        prev_b = QToolButton()
+        prev_b.setText("▲")
+        prev_b.setToolTip("Previous match (Shift+F3)")
+        next_b = QToolButton()
+        next_b.setText("▼")
+        next_b.setToolTip("Next match (F3)")
+        self.case = QCheckBox("Match case")
+        self.word = QCheckBox("Whole word")
+        close = QToolButton()
+        close.setText("✕")
+        close.setToolTip("Close (Esc)")
+        for w in (QLabel("Find"), self.find, self.count, prev_b, next_b, self.case, self.word, close):
+            r1.addWidget(w)
+        r1.setStretch(1, 1)
+        self.rrow = QWidget()
+        r2 = QHBoxLayout(self.rrow)
+        r2.setContentsMargins(0, 0, 0, 0)
+        self.repl = QLineEdit()
+        self.repl.setPlaceholderText("Replace with  (Enter = replace and go to next)")
+        one = QPushButton("Replace")
+        every = QPushButton("Replace all")
+        for w in (QLabel("Replace"), self.repl, one, every):
+            r2.addWidget(w)
+        r2.setStretch(1, 1)
+        v.addLayout(r1)
+        v.addWidget(self.rrow)
+        self.find.textChanged.connect(lambda: self.search(keep=True))
+        self.case.toggled.connect(lambda: self.search(keep=True))
+        self.word.toggled.connect(lambda: self.search(keep=True))
+        self.find.installEventFilter(self)
+        self.repl.installEventFilter(self)
+        prev_b.clicked.connect(self.prev)
+        next_b.clicked.connect(self.next)
+        one.clicked.connect(self.replace_one)
+        every.clicked.connect(self.replace_all)
+        close.clicked.connect(self.close_bar)
+        editor.document().contentsChanged.connect(self._doc_changed)
+        self.hide()
+
+    # ---- opening / closing
+    def open_bar(self, replace=False):
+        sel = self.ed.textCursor().selectedText()
+        if sel and "\u2029" not in sel:
+            self.find.blockSignals(True)
+            self.find.setText(sel)
+            self.find.blockSignals(False)
+        self.rrow.setVisible(replace)
+        self.show()
+        (self.repl if replace and self.find.text() else self.find).setFocus()
+        (self.repl if replace and self.find.text() else self.find).selectAll()
+        self.search(keep=True)
+
+    def close_bar(self):
+        self.hide()
+        self.ed.find_hits, self.ed.find_current = [], -1
+        self.ed._extra()
+        self.ed.setFocus()
+
+    def eventFilter(self, obj, e):
+        if e.type() == e.Type.KeyPress:
+            if e.key() == Qt.Key_Escape:
+                self.close_bar()
+                return True
+            if e.key() in (Qt.Key_Return, Qt.Key_Enter):
+                if obj is self.repl:
+                    self.replace_one()
+                elif e.modifiers() & Qt.ShiftModifier:
+                    self.prev()
+                else:
+                    self.next()
+                return True
+        return super().eventFilter(obj, e)
+
+    # ---- searching
+    def _flags(self):
+        f = QTextDocument.FindFlag(0)
+        if self.case.isChecked():
+            f |= QTextDocument.FindCaseSensitively
+        if self.word.isChecked():
+            f |= QTextDocument.FindWholeWords
+        return f
+
+    def _hits(self) -> list[tuple[int, int]]:
+        q = self.find.text()
+        if not q:
+            return []
+        doc = self.ed.document()
+        hits, c = [], QTextCursor(doc)
+        while True:
+            c = doc.find(q, c, self._flags())
+            if c.isNull():
+                break
+            hits.append((c.selectionStart(), c.selectionEnd()))
+            if len(hits) > 100000:
+                break
+        return hits
+
+    def search(self, keep=False):
+        hits = self._hits()
+        pos = self.ed.textCursor().selectionStart()
+        cur = -1
+        if hits:
+            cur = next((k for k, (a, _) in enumerate(hits) if a >= pos), 0)
+        self._set(hits, cur, move=False)
+        if hits and not keep:
+            self._goto(cur)
+
+    def _set(self, hits, cur, move=True):
+        self.ed.find_hits, self.ed.find_current = hits, cur
+        q = self.find.text()
+        if not q:
+            self.count.setText("")
+        elif not hits:
+            self.count.setText("<span style='color:#f0a35e'>no matches</span>")
+        else:
+            self.count.setText(f"{cur + 1} of {len(hits)}" if cur >= 0 else f"{len(hits)} matches")
+        self.ed._extra()
+        if move and cur >= 0:
+            self._goto(cur)
+
+    def _goto(self, k):
+        a, b = self.ed.find_hits[k]
+        c = self.ed.textCursor()
+        c.setPosition(a)
+        c.setPosition(b, QTextCursor.KeepAnchor)
+        self.ed.setTextCursor(c)
+        self.ed.centerCursor()
+        self.ed.find_current = k
+        self.ed._extra()
+
+    def _step(self, d):
+        if not self.isVisible():
+            self.open_bar(self.rrow.isVisible())
+        hits = self._hits()
+        if not hits:
+            self._set(hits, -1)
+            return
+        c = self.ed.textCursor()
+        if d > 0:
+            pos = c.selectionEnd() if c.hasSelection() else c.position()
+            k = next((i for i, (a, _) in enumerate(hits) if a >= pos), 0)
+        else:
+            pos = c.selectionStart()
+            k = next((i for i in range(len(hits) - 1, -1, -1) if hits[i][0] < pos), len(hits) - 1)
+        self._set(hits, k)
+
+    def next(self):
+        self._step(1)
+
+    def prev(self):
+        self._step(-1)
+
+    # ---- replacing
+    def replace_one(self):
+        if self.ed.isReadOnly():
+            return
+        hits = self._hits()
+        c = self.ed.textCursor()
+        sel = (c.selectionStart(), c.selectionEnd())
+        if sel in hits:                     # the selected match is replaced, then jump to the next one
+            c.insertText(self.repl.text())
+            self.ed.setTextCursor(c)
+        self.next()
+
+    def replace_all(self):
+        if self.ed.isReadOnly():
+            return
+        hits = self._hits()
+        if not hits:
+            self._set(hits, -1)
+            return
+        c = QTextCursor(self.ed.document())
+        c.beginEditBlock()                 # one Ctrl+Z undoes the whole Replace all
+        for a, b in reversed(hits):
+            c.setPosition(a)
+            c.setPosition(b, QTextCursor.KeepAnchor)
+            c.insertText(self.repl.text())
+        c.endEditBlock()
+        n = len(hits)
+        QTimer.singleShot(20, lambda: self.count.setText(f"replaced {n}"))
+
+    def _doc_changed(self):
+        if self.isVisible() and self.find.text():
+            QTimer.singleShot(0, lambda: self.search(keep=True) if self.isVisible() else None)
+
+
 class StickyMenu(QMenu):
     """A menu that stays open when a checkable item is toggled, so several options can be set in one go."""
 
@@ -634,7 +853,16 @@ class MainWindow(QMainWindow):
         cv = QVBoxLayout(code_wrap)
         cv.setContentsMargins(6, 6, 6, 6)
         cv.addWidget(self.code, 1)
+        self.findbar = FindBar(self.code)
+        cv.addWidget(self.findbar)
         cv.addWidget(self.code_status)
+        for keys, fn in (("F3", lambda: self.findbar.next()), ("Shift+F3", lambda: self.findbar.prev())):
+            sc = QShortcut(QKeySequence(keys), code_wrap)
+            sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sc.activated.connect(fn)
+        esc = QShortcut(QKeySequence("Escape"), self.code)
+        esc.setContext(Qt.WidgetShortcut)
+        esc.activated.connect(lambda: self.findbar.close_bar() if self.findbar.isVisible() else None)
         self.tabs.addTab(code_wrap, tool_icon("code", 18), "Code View")
         self.tabs.currentChanged.connect(self._tab_changed)
         self._prev_tab = 0
@@ -710,6 +938,8 @@ class MainWindow(QMainWindow):
         self.a_down = self._act("Move down", lambda: self.shift_selected(1), "Ctrl+Down", "down")
         self.a_selall = self._act("Select all", lambda: self.table.selectAll(), "Ctrl+A")
         self.a_settings = self._act("Settings…", self.open_settings, "Ctrl+,", "settings")
+        self.a_find = self._act("Find in code…", lambda: self.open_find(False), "Ctrl+F")
+        self.a_replace = self._act("Replace in code…", lambda: self.open_find(True), "Ctrl+H")
         for a in (self.a_edit, self.a_delete, self.a_cut, self.a_copy, self.a_paste, self.a_selall, self.a_dup,
                   self.a_toggle, self.a_up, self.a_down):
             a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
@@ -789,6 +1019,8 @@ class MainWindow(QMainWindow):
         em.addActions([self.a_cut, self.a_copy, self.a_paste, self.a_selall])
         em.addSeparator()
         em.addActions([self.a_edit, self.a_dup, self.a_toggle, self.a_delete, self.a_up, self.a_down])
+        em.addSeparator()
+        em.addActions([self.a_find, self.a_replace])
         im = mb.addMenu("&Insert")
         for label, icon, items in ALL_MENUS:
             sub = im.addMenu(tool_icon(icon, 18), label)
@@ -809,6 +1041,8 @@ class MainWindow(QMainWindow):
         pm.addSeparator()
         pm.addAction(hk(self._act("Record", self.toggle_record, icon="record"), "record"))
         pm.addMenu(self.rec_menu)
+        pm.addSeparator()
+        pm.addAction(self._act("Choose windows…", self.choose_windows))
         hm = mb.addMenu("&Help")
         hm.addAction(self._act("Code View syntax…", self.show_syntax))
         hm.addAction(self._act("Load example macro", self.load_example))
@@ -1641,7 +1875,42 @@ class MainWindow(QMainWindow):
             return
         if self.state != "idle":
             return
+        if not self._ensure_windows(ask=True):
+            return
         self._start_engine(start=max(0, start))
+
+    def _ensure_windows(self, ask: bool) -> bool:
+        """Macros that control named windows: confirm / choose which real window each name means."""
+        import windows
+        from models import window_names
+        names = window_names(self.macro.steps)
+        if not names:
+            return True
+        all_bound = all(windows.is_bound(n) for n in names)
+        if all_bound and not (ask and self.settings.get("ask_windows", True)):
+            return True
+        self.hotkeys.suspended = True
+        try:
+            ok = WindowsDialog(names, self.settings, self).exec()
+        finally:
+            self.hotkeys.suspended = False
+        if ok:
+            self.log_message("info", "Windows: " + "   ".join(f"{n} = {windows.describe(n)}" for n in names))
+        return bool(ok)
+
+    def open_find(self, replace=False):
+        if self.tabs.currentIndex() != 1:
+            self.tabs.setCurrentIndex(1)
+        self.findbar.open_bar(replace)
+
+    def choose_windows(self):
+        from models import window_names
+        names = window_names(self.macro.steps)
+        if not names:
+            QMessageBox.information(self, "Choose windows", "This macro doesn't use named windows yet. Add a "
+                                    "'Focus window' step (Insert » Misc) or set an image search region to Window.")
+            return
+        self._ensure_windows(ask=True)
 
     def step_line(self):
         if self.state == "recording":
@@ -1650,10 +1919,12 @@ class MainWindow(QMainWindow):
             self.engine.step_once()
             self._set_state("stepping")
             return
+        if not self._ensure_windows(ask=False):
+            return
         self._start_engine(start=max(0, self._cur_row(0)), step_mode=True)
 
     def test_step(self, row):
-        if self.state == "idle":
+        if self.state == "idle" and self._ensure_windows(ask=False):
             self._start_engine(test_index=row)
 
     def auto_find_row(self, row):

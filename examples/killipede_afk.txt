@@ -1,0 +1,180 @@
+# ====== Killipede AFK farm - Storm + Death (two Wizard101 windows) ======
+# SETUP (once):  1) Put both game windows side by side (they must not overlap).
+#   2) Double-click every image step and Capture its card / icon (the file name is kept).
+#   3) Set the TODO coordinates: potion buttons, the two wizard targets, the two "neutral" mouse spots.
+#   4) Press Play: pick which window is Storm and which is Death (asked every time).
+# Images: storm_hp_healthy death_hp_healthy spellbook enemy3 pass five_pip_lit stormblade deathblade
+#         mass_feint extract_insect tempest tempest_insect scarecrow scarecrow_insect  (.png)
+SET $feinted = 0
+SET $turn = 0
+SET $feint_tries = 0
+LABEL : roam_loop
+# ---------- State 1: out of combat - stand still, potions, wait for a battle ----------
+IF IMAGE NOT FOUND "storm_hp_healthy.png" [Region: Window "Storm"] ; Storm HP globe looks healthy?
+    FOCUS WINDOW "Storm"
+    CLICK LEFT (120, 1000) ; TODO Storm potion button
+    WAIT 1500 ; TODO potion settle
+ENDIF
+IF IMAGE NOT FOUND "death_hp_healthy.png" [Region: Window "Death"] ; Death HP globe looks healthy?
+    FOCUS WINDOW "Death"
+    CLICK LEFT (1080, 1000) ; TODO Death potion button
+    WAIT 1500 ; TODO potion settle
+ENDIF
+IF IMAGE FOUND "spellbook.png" [Region: Window "Storm"] ; spellbook visible = out of combat
+    WAIT 1000 ; TODO poll interval
+    GOTO : roam_loop
+ENDIF
+# Spellbook gone. Loading screens and menus hide it too, so make sure it stays gone for 3 s.
+WAIT 3000 ; TODO combat confirm time
+IF IMAGE FOUND "spellbook.png" [Region: Window "Storm"]
+    GOTO : roam_loop
+ENDIF
+# ---------- Battle started ----------
+LOG "Battle started"
+SET $feinted = 0
+SET $feint_tries = 0
+SET $turn = 1
+WAIT 1000 ; TODO battle-start settle (+3 s above = 4 s): zoom-in done, late 3rd enemy joined
+FIND IMAGE "pass.png" [Region: Window "Storm", Then: None, Timeout: 30s, OnFail: Goto roam_loop] ; wait for the first planning phase
+LABEL : combat_loop
+# ---------- State 3 start of every planning phase: battle over? ----------
+IF IMAGE FOUND "spellbook.png" [Region: Window "Storm"]
+    LOG "Battle over"
+    WAIT 2000 ; TODO post-battle settle
+    GOTO : roam_loop
+ENDIF
+# ---------- Monstrology first: enchant every attack card with every Extract Insect ----------
+FOCUS WINDOW "Storm"
+MOVE (900, 120) ; TODO Storm neutral spot (off the cards, inside Storm's window)
+WAIT 300
+REPEAT 7
+    IF IMAGE NOT FOUND "extract_insect.png" [Region: Window "Storm"]
+        BREAK
+    ENDIF
+    IF IMAGE NOT FOUND "tempest.png" [Region: Window "Storm"] ; plain (not yet enchanted) Tempest
+        BREAK
+    ENDIF
+    FIND IMAGE "extract_insect.png" [Region: Window "Storm", Then: Click Left, Timeout: Once]
+    WAIT 400 ; TODO click delay
+    FIND IMAGE "tempest.png" [Region: Window "Storm", Then: Click Left, Timeout: Once]
+    MOVE (900, 120) ; TODO Storm neutral spot
+    WAIT 700 ; TODO hand re-sort
+END REPEAT
+FOCUS WINDOW "Death"
+MOVE (1860, 120) ; TODO Death neutral spot (off the cards, inside Death's window)
+WAIT 300
+REPEAT 7
+    IF IMAGE NOT FOUND "extract_insect.png" [Region: Window "Death"]
+        BREAK
+    ENDIF
+    IF IMAGE NOT FOUND "scarecrow.png" [Region: Window "Death"] ; plain Scarecrow (Rank 15+)
+        BREAK
+    ENDIF
+    FIND IMAGE "extract_insect.png" [Region: Window "Death", Then: Click Left, Timeout: Once]
+    WAIT 400 ; TODO click delay
+    FIND IMAGE "scarecrow.png" [Region: Window "Death", Then: Click Left, Timeout: Once]
+    MOVE (1860, 120) ; TODO Death neutral spot
+    WAIT 700 ; TODO hand re-sort
+END REPEAT
+IF $turn == 1
+    # ---------- State 2: turn 1 (once per battle) ----------
+    SET $turn = 2
+    IF IMAGE FOUND "enemy3.png" [Region: Window "Storm"] ; 3rd enemy present (narrow the region to slot 3)
+        LOG "Turn 1: 3+ enemies - Mass Feint + Stormblade"
+        FOCUS WINDOW "Death"
+        FIND IMAGE "mass_feint.png" [Region: Window "Death", Then: Click Left, Timeout: Once] ; AoE - one click
+        SET $feinted = $found
+        IF $found == 0
+            FIND IMAGE "pass.png" [Region: Window "Death", Then: Click Left, Timeout: Once] ; no Mass Feint in hand
+        ENDIF
+        MOVE (1860, 120) ; TODO Death neutral spot
+    ELSE
+        LOG "Turn 1: 1-2 enemies - Deathblade + Stormblade, Mass Feint held"
+        FOCUS WINDOW "Death"
+        FIND IMAGE "deathblade.png" [Region: Window "Death", Then: Click Left, Timeout: Once] ; single target - 2 clicks
+        IF $found == 1
+            CLICK LEFT (1440, 760) ; TODO Death wizard on the circle (Death's window)
+        ELSE
+            FIND IMAGE "pass.png" [Region: Window "Death", Then: Click Left, Timeout: Once]
+        ENDIF
+        MOVE (1860, 120) ; TODO Death neutral spot
+    ENDIF
+    FOCUS WINDOW "Storm"
+    FIND IMAGE "stormblade.png" [Region: Window "Storm", Then: Click Left, Timeout: Once] ; single target - 2 clicks
+    IF $found == 1
+        CLICK LEFT (480, 760) ; TODO Storm wizard on the circle (Storm's window)
+    ELSE
+        FIND IMAGE "pass.png" [Region: Window "Storm", Then: Click Left, Timeout: Once]
+    ENDIF
+    MOVE (900, 120) ; TODO Storm neutral spot
+ELSE
+    IF $feinted == 0
+        # ---------- Late joiner: Death casts Mass Feint, Storm holds ----------
+        LOG "Late Mass Feint"
+        FOCUS WINDOW "Storm"
+        FIND IMAGE "pass.png" [Region: Window "Storm", Then: Click Left, Timeout: Once] ; or a backup blade + Storm target
+        MOVE (900, 120) ; TODO Storm neutral spot
+        FOCUS WINDOW "Death"
+        FIND IMAGE "mass_feint.png" [Region: Window "Death", Then: Click Left, Timeout: Once] ; AoE - one click
+        SET $feinted = $found
+        IF $found == 0
+            FIND IMAGE "pass.png" [Region: Window "Death", Then: Click Left, Timeout: Once]
+            SET $feint_tries = $feint_tries + 1
+            IF $feint_tries >= 2 ; TODO give up waiting for Mass Feint after this many rounds
+                SET $feinted = 1
+            ENDIF
+        ENDIF
+        MOVE (1860, 120) ; TODO Death neutral spot
+    ELSE
+        IF IMAGE FOUND "five_pip_lit.png" [Region: Window "Storm"] ; 5 pips ready
+            # ---------- Attack: enchanted Tempest (Storm), Scarecrow (Death, Rank 15+) ----------
+            LOG "Attack"
+            FOCUS WINDOW "Storm"
+            FIND IMAGE "tempest_insect.png" [Region: Window "Storm", Then: Click Left, Timeout: Once] ; AoE - one click
+            IF $found == 0
+                FIND IMAGE "tempest.png" [Region: Window "Storm", Then: Click Left, Timeout: Once]
+            ENDIF
+            IF $found == 0
+                FIND IMAGE "pass.png" [Region: Window "Storm", Then: Click Left, Timeout: Once]
+            ENDIF
+            MOVE (900, 120) ; TODO Storm neutral spot
+            FOCUS WINDOW "Death"
+            FIND IMAGE "scarecrow_insect.png" [Region: Window "Death", Then: Click Left, Timeout: Once] ; AoE - one click
+            IF $found == 0
+                FIND IMAGE "scarecrow.png" [Region: Window "Death", Then: Click Left, Timeout: Once]
+            ENDIF
+            IF $found == 0
+                FIND IMAGE "pass.png" [Region: Window "Death", Then: Click Left, Timeout: Once]
+            ENDIF
+            MOVE (1860, 120) ; TODO Death neutral spot
+        ELSE
+            LOG "Not 5 pips yet - both pass"
+            FOCUS WINDOW "Storm"
+            FIND IMAGE "pass.png" [Region: Window "Storm", Then: Click Left, Timeout: Once] ; or a backup blade + Storm target
+            MOVE (900, 120) ; TODO Storm neutral spot
+            FOCUS WINDOW "Death"
+            FIND IMAGE "pass.png" [Region: Window "Death", Then: Click Left, Timeout: Once]
+            MOVE (1860, 120) ; TODO Death neutral spot
+        ENDIF
+    ENDIF
+ENDIF
+# ---------- Round wait: instead of fixed waits, watch Storm's Pass button ----------
+# 1) the round starts: Pass disappears (max ~20 s)
+REPEAT 20
+    IF IMAGE NOT FOUND "pass.png" [Region: Window "Storm"]
+        BREAK
+    ENDIF
+    WAIT 1000
+END REPEAT
+# 2) next planning phase (Pass back) or battle over (spellbook back), max ~90 s
+REPEAT 90
+    IF IMAGE FOUND "pass.png" [Region: Window "Storm"]
+        BREAK
+    ENDIF
+    IF IMAGE FOUND "spellbook.png" [Region: Window "Storm"]
+        BREAK
+    ENDIF
+    WAIT 1000
+END REPEAT
+WAIT 700 ; TODO let the new hand finish dealing
+GOTO : combat_loop

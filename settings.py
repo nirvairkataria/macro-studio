@@ -33,6 +33,7 @@ DEFAULTS = {
     "park_mouse": False,            # move the pointer off the search area while the screenshot is taken
     "check_updates": True,          # look for a new version (once a day) when the app starts
     "last_update_check": 0,
+    "ask_windows": True,            # confirm which window is which each time a multi-window macro is played
     "recent_files": [],
 }
 

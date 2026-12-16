@@ -62,6 +62,8 @@ def region_text(p: dict) -> str:
     if mode == "region":
         r = p.get("region", [0, 0, 0, 0])
         return "(" + ",".join(str(int(v)) for v in r) + ")"
+    if mode == "window":
+        return f"Window {q(p.get('region_window', ''))}"
     return "Desktop"
 
 
@@ -216,6 +218,9 @@ def step_to_line(s: Step) -> str:
         return "STOP"
     if t == T.COMMENT:
         return f"# {p.get('text', '')}"
+    if t == T.FOCUS_WINDOW:
+        w = int(p.get("wait", 150) or 0)
+        return f"FOCUS WINDOW {q(p.get('window', ''))}" + (f" [Wait: {w}]" if w != 150 else "")
     return f"# unknown step {t}"
 
 
@@ -340,6 +345,9 @@ def describe(s: Step) -> tuple[str, str]:
         return "Log", q(p.get("message", ""))
     if t == T.COMMENT:
         return "Comment", str(p.get("text", ""))
+    if t == T.FOCUS_WINDOW:
+        w = int(p.get("wait", 150) or 0)
+        return "Focus window", f"{q(p.get('window', ''))}" + (f"  then wait {fmt_ms(w)}" if w else "")
     return s.info["name"], ""
 
 
@@ -460,10 +468,16 @@ def _region(v: str, p: dict):
     elif lv.startswith("monitor"):
         p["region_mode"] = "monitor"
         p["monitor"] = _int(lv.replace("monitor", "") or 1, "monitor number")
+    elif lv.startswith("window"):
+        name = v[6:].strip().strip('"').strip()
+        if not name:
+            raise DslError('Region: Window needs a window name, e.g. Region: Window "Storm"')
+        p["region_mode"] = "window"
+        p["region_window"] = name
     else:
         nums = re.findall(r"-?\d+", v)
         if len(nums) != 4:
-            raise DslError("Region must be Desktop, Monitor N or (x, y, w, h)")
+            raise DslError('Region must be Desktop, Monitor N, Window "name" or (x, y, w, h)')
         p["region_mode"] = "region"
         p["region"] = [int(n) for n in nums]
 
@@ -779,6 +793,16 @@ def parse_line(body: str) -> Step:
         return Step.new(T.STOP)
     if kw == "LOG":
         return Step.new(T.LOG, message=_string(main))
+    if kw == "FOCUS":
+        if len(mwords) < 2 or mwords[1].upper() != "WINDOW":
+            raise DslError('Syntax: FOCUS WINDOW "name" [Wait: 150]')
+        st = Step.new(T.FOCUS_WINDOW, window=_string(main[len(mwords[0]):].strip()[6:].strip(), "window name"))
+        for k, v in opts.items():
+            if k == "wait":
+                st.params["wait"] = max(0, _int(v))
+            else:
+                raise DslError(f"Unknown option '{k}'")
+        return st
     raise DslError(f"Unknown command '{words[0]}'")
 
 
@@ -829,7 +853,7 @@ IMAGE        IF IMAGE FOUND "enemy.png" [Mask: Diamond, Scale: 0.50-1.50, Tol: 2
              IF IMAGE NOT FOUND "x.png" [Region: Monitor 2]
              FIND IMAGE "btn.png" [Tol: 15%, Then: Click Left, Timeout: 30s, OnFail: Goto retry]
              options: Mask: Rectangle|Circle|Diamond|Freeform  Scale: a-b  Step: 0.05  Tol: n%
-                      Region: Desktop|Monitor N|(x,y,w,h)  Method: CCOEFF|SQDIFF  Gray: yes  ColorCheck: yes
+                      Region: Desktop|Monitor N|Window "name"|(x,y,w,h)  Method: CCOEFF|SQDIFF  Gray: yes  ColorCheck: yes
                       Rotate: 30 (search ±30°)  Mode: Features (fast, any rotation)  Perspective: yes
                       Detail: off (allow look-alikes - not recommended)
              Timeout: how long to keep looking (default 120s; 10s, 2.5s, 5000ms, Once = no waiting)
@@ -838,6 +862,8 @@ TEXT (OCR)   FIND TEXT "LOGAN" [Then: Click Left, Timeout: 30s, OnFail: Goto ret
              options: Region: ...  Case: yes  Whole: no (also inside longer words)  Similar: 90%
                       Lookalikes: yes (O=0, I=1=l, S=5, B=8)  MinConf: 60%  Index: 2 (2nd match)
              Whole-word + 100% similar (default): "LOGAN" never clicks LOGIN, HOGAN, SLOGAN, LOGANS
+WINDOWS      FOCUS WINDOW "Storm" [Wait: 150]    bring a named window to the front (chosen when you press Play)
+             Region: Window "Storm"              image / text searches only look inside that window
 MISC         LOG "count is {$count}"   STOP   # comment   // disabled line   step ; trailing note
 VARIABLES    set automatically: $found $match_x $match_y $match_conf $match_scale $mouse_x $mouse_y
              $loop (current REPEAT iteration, starting at 1)  $ocr_text
