@@ -1068,6 +1068,126 @@ def ocr_words(img, engine: str = "auto", tesseract_cmd: str = "", variant=None) 
                       "or `pip install easyocr`. (" + "; ".join(errors) + ")")
 
 
+# --------------------------------------------------------------------------- #
+#  Reading a value (number / text) from a small screen area
+# --------------------------------------------------------------------------- #
+def _digit_variants(img):
+    """Binary versions of a small number for OCR: upscaled, thresholded per colour channel, dark on white.
+    Game numbers are usually a coloured fill with a dark outline on a busy background, so several colour
+    channels are tried and the readings vote."""
+    h = img.shape[0]
+    f = max(2.0, 90.0 / max(1, h))
+    big = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+    b, g, r = cv2.split(big)
+    gray = cv2.cvtColor(big, cv2.COLOR_BGR2GRAY)
+    rg = np.minimum(r, g)
+    chans = [("green", g), ("gray", gray), ("min", np.minimum(rg, b)), ("warm", cv2.subtract(rg, b)),
+             ("value", np.maximum(np.maximum(r, g), b)), ("blue", b), ("cool", cv2.subtract(b, rg))]
+    for name, ch in chans:
+        _, th = cv2.threshold(cv2.GaussianBlur(ch, (5, 5), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        border = np.concatenate([th[0], th[-1], th[:, 0], th[:, -1]])
+        if border.mean() < 127:          # the class touching the border is the background -> make it white
+            th = 255 - th
+        yield name, cv2.copyMakeBorder(th, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255)
+
+
+@dataclass
+class ReadResult:
+    ok: bool
+    value: object = None          # int for numbers, str for text
+    raw: str = ""
+    votes: dict | None = None
+    elapsed_ms: float = 0.0
+    note: str = ""
+
+    def summary(self) -> str:
+        if self.ok:
+            v = f"{self.value}" if isinstance(self.value, int) else f"\"{self.value}\""
+            agree = f"  ({max(self.votes.values())}/{sum(self.votes.values())} readings agree)" if self.votes else ""
+            return f"read {v}{agree}  [{self.elapsed_ms:.0f} ms]"
+        return f"could not read it{(' - ' + self.note) if self.note else ''}  [{self.elapsed_ms:.0f} ms]"
+
+
+def read_number(img, engine: str = "auto", tesseract_cmd: str = "", min_votes: int = 2) -> ReadResult:
+    """Digits in a small image (e.g. an HP number). Several pre-processed copies are read and must agree:
+    a wrong number is worse than none, so an unclear reading returns ok=False instead of a guess."""
+    import collections
+    t0 = time.perf_counter()
+    votes: collections.Counter = collections.Counter()
+    seen = []
+    errors = []
+    use_tess = engine in ("auto", "tesseract")
+    pt = None
+    if use_tess:
+        try:
+            pt = _tesseract(tesseract_cmd)
+            pt.get_tesseract_version()
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"tesseract: {e}")
+            pt = None
+    variants = list(_digit_variants(img))
+    for k, (name, im) in enumerate(variants):
+        txt = ""
+        if pt is not None:
+            cfg = "--psm 7 -c tessedit_char_whitelist=0123456789"
+            txt = pt.image_to_string(im, config=cfg).strip()
+            if not txt:
+                txt = pt.image_to_string(im, config=cfg.replace("--psm 7", "--psm 8")).strip()
+        elif engine in ("auto", "easyocr"):
+            try:
+                txt = " ".join(t for _, t, _ in _easyocr().readtext(cv2.cvtColor(im, cv2.COLOR_GRAY2RGB),
+                                                                    allowlist="0123456789"))
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"easyocr: {e}")
+                break
+        digits = "".join(c for c in txt if c.isdigit())
+        seen.append((name, digits))
+        if digits:
+            votes[digits] += 1
+        # early stop: the first three readings all agree
+        if k == 2 and len(votes) == 1 and next(iter(votes.values())) == 3:
+            break
+    ms = (time.perf_counter() - t0) * 1000
+    if not seen and errors:
+        raise VisionError("No OCR engine available. Install Tesseract + `pip install pytesseract`. ("
+                          + "; ".join(errors) + ")")
+    raw = " / ".join(f"{n}:{d or '-'}" for n, d in seen)
+    if not votes:
+        return ReadResult(False, None, raw, {}, ms, "no digits found")
+    ranked = sorted(votes.items(), key=lambda kv: (-kv[1], -len(kv[0])))
+    best, n = ranked[0]
+    second = ranked[1][1] if len(ranked) > 1 else 0
+    if n < min_votes or n <= second:
+        return ReadResult(False, None, raw, dict(votes), ms,
+                          "readings disagree: " + ", ".join(f"{k}×{v}" for k, v in ranked[:4]))
+    return ReadResult(True, int(best), raw, dict(votes), ms)
+
+
+def read_text_value(img, engine: str = "auto", tesseract_cmd: str = "") -> ReadResult:
+    t0 = time.perf_counter()
+    words = []
+    for v in _ocr_variants(img)[:3]:
+        words = ocr_words(img, engine, tesseract_cmd, v)
+        if words:
+            break
+    lines: dict = {}
+    for w in words:
+        lines.setdefault(w.line, []).append(w)
+    text = " ".join(" ".join(x.text for x in sorted(ws, key=lambda w: w.x)) for _, ws in sorted(lines.items()))
+    ms = (time.perf_counter() - t0) * 1000
+    return ReadResult(bool(text), text, text, None, ms, "" if text else "no text found")
+
+
+def read_value(p: dict, engine: str = "auto", tesseract_cmd: str = "", screenshot=None) -> ReadResult:
+    """READ NUMBER / READ TEXT: OCR the step's region."""
+    img = screenshot if screenshot is not None else grab(resolve_region(p))
+    if img.size == 0:
+        raise VisionError("The area to read is empty")
+    if p.get("numbers", True):
+        return read_number(img, engine, tesseract_cmd)
+    return read_text_value(img, engine, tesseract_cmd)
+
+
 _LOOKALIKE = str.maketrans({"0": "o", "1": "l", "i": "l", "|": "l", "!": "l", "5": "s", "8": "b"})
 _EDGE_PUNCT = "\"'`.,:;!?()[]{}<>«»“”‘’*_-–—~"
 

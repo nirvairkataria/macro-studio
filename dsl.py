@@ -218,6 +218,12 @@ def step_to_line(s: Step) -> str:
         return "STOP"
     if t == T.COMMENT:
         return f"# {p.get('text', '')}"
+    if t == T.READ_TEXT:
+        o = [f"Region: {region_text(p)}"]
+        if int(p.get("tries", 3) or 1) != 3:
+            o.append(f"Tries: {int(p.get('tries', 3) or 1)}")
+        what = "NUMBER" if p.get("numbers", True) else "TEXT"
+        return f"READ {what} ${str(p.get('var', '')).lstrip('$')} [{', '.join(o)}]"
     if t == T.FOCUS_WINDOW:
         w = int(p.get("wait", 150) or 0)
         return f"FOCUS WINDOW {q(p.get('window', ''))}" + (f" [Wait: {w}]" if w != 150 else "")
@@ -345,6 +351,11 @@ def describe(s: Step) -> tuple[str, str]:
         return "Log", q(p.get("message", ""))
     if t == T.COMMENT:
         return "Comment", str(p.get("text", ""))
+    if t == T.READ_TEXT:
+        what = "Read number" if p.get("numbers", True) else "Read text"
+        tries = int(p.get("tries", 3) or 1)
+        return what, (f"${str(p.get('var', '')).lstrip('$')}  ←  {region_text(p)}"
+                      + (f"  · up to {tries} tries" if tries > 1 else ""))
     if t == T.FOCUS_WINDOW:
         w = int(p.get("wait", 150) or 0)
         return "Focus window", f"{q(p.get('window', ''))}" + (f"  then wait {fmt_ms(w)}" if w else "")
@@ -793,6 +804,19 @@ def parse_line(body: str) -> Step:
         return Step.new(T.STOP)
     if kw == "LOG":
         return Step.new(T.LOG, message=_string(main))
+    if kw == "READ":
+        m = re.match(r"^READ\s+(NUMBER|NUM|TEXT)\s+\$?([A-Za-z_]\w*)\s*$", main, re.I)
+        if not m:
+            raise DslError("Syntax: READ NUMBER $hp [Region: (x,y,w,h)]  or  READ TEXT $name [Region: ...]")
+        st = Step.new(T.READ_TEXT, var=m.group(2), numbers=m.group(1).upper() != "TEXT")
+        for k, v in opts.items():
+            if k == "region":
+                _region(v, st.params)
+            elif k in ("tries", "attempts"):
+                st.params["tries"] = max(1, min(20, _int(v)))
+            else:
+                raise DslError(f"Unknown option '{k}'")
+        return st
     if kw == "FOCUS":
         if len(mwords) < 2 or mwords[1].upper() != "WINDOW":
             raise DslError('Syntax: FOCUS WINDOW "name" [Wait: 150]')
@@ -862,6 +886,9 @@ TEXT (OCR)   FIND TEXT "LOGAN" [Then: Click Left, Timeout: 30s, OnFail: Goto ret
              options: Region: ...  Case: yes  Whole: no (also inside longer words)  Similar: 90%
                       Lookalikes: yes (O=0, I=1=l, S=5, B=8)  MinConf: 60%  Index: 2 (2nd match)
              Whole-word + 100% similar (default): "LOGAN" never clicks LOGIN, HOGAN, SLOGAN, LOGANS
+READ (OCR)   READ NUMBER $hp [Region: (1500,900,120,40)]    reads the digits in that area into $hp
+             READ TEXT $name [Region: (...), Tries: 3]     $found = 1 if it could read it, else 0 ($hp unchanged)
+             then e.g.  IF $found == 1  /  IF $hp < 2500  ...  (a number is only stored when the readings agree)
 WINDOWS      FOCUS WINDOW "Storm" [Wait: 150]    bring a named window to the front (chosen when you press Play)
              Region: Window "Storm"              image / text searches only look inside that window
 MISC         LOG "count is {$count}"   STOP   # comment   // disabled line   step ; trailing note

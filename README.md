@@ -188,6 +188,25 @@ It is strict by default, so text in the same font with different content is not 
 with a zero versus `LOGAN`, it may read both the same way. When that matters, capture the word as an **image**
 instead: the detail check tells them apart.
 
+#### Reading a number (health, mana, gold…)
+
+**Read number / text** (*Image/OCR* menu) reads a small area into a variable, so the macro can act on the value:
+
+```
+READ NUMBER $hp [Region: (1500,900,120,40)]
+IF $found == 1
+    IF $hp < 2500
+        CLICK LEFT (1520, 1000) ; potion
+    ENDIF
+ENDIF
+```
+
+Draw a tight box around just the number; the editor reads it as soon as you finish and shows what it got. Game
+numbers usually have a coloured fill and an outline on a busy background, so several cleaned-up copies are read and
+must agree. If they don't (an animation, a damage number flying over it), it looks again (*Tries*, default 3). If
+it still can't tell, `$found` is 0 and the variable keeps its previous value. It never guesses, so check `$found`
+before acting on the number. *Read text* stores the words instead (also in `$ocr_text`).
+
 Keep the Macro Studio window **off the part of the screen being searched**: put it on a second monitor, or turn
 on *Settings → Playback → Minimize window while playing*. Otherwise the window can hide the target.
 

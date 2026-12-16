@@ -49,6 +49,7 @@ class T:
     STOP = "stop"
     COMMENT = "comment"
     FOCUS_WINDOW = "focus_window"  # bring a named (bound) window to the front
+    READ_TEXT = "read_text"      # OCR a small area into a variable (numbers or text)
 
 
 IF_TYPES = {T.IF_VAR, T.IF_PIXEL, T.IF_IMAGE, T.IF_TEXT}
@@ -93,6 +94,7 @@ STEP_INFO: dict[str, dict] = {
     T.STOP:        dict(name="Stop macro",       cat="Misc",     color="#ff5c5c", glyph="■"),
     T.COMMENT:     dict(name="Comment",          cat="Misc",     color="#6b7686", glyph="#"),
     T.FOCUS_WINDOW: dict(name="Focus window",    cat="Window",   color="#4ad0ff", glyph="❐"),
+    T.READ_TEXT:   dict(name="Read number / text", cat="Image",  color="#ff6b9a", glyph="№"),
 }
 
 
@@ -182,6 +184,10 @@ def default_params(step_type: str) -> dict:
         d = dict(message="")
     elif step_type == T.COMMENT:
         d = dict(text="")
+    elif step_type == T.READ_TEXT:
+        # var: variable that receives the value; numbers: digits only (-> int); tries: readings before giving up
+        d = dict(var="value", numbers=True, tries=3, region_mode="region", monitor=1, region=[0, 0, 0, 0],
+                 region_window="")
     elif step_type == T.FOCUS_WINDOW:
         d = dict(window="", wait=150)     # wait: ms to let the window come to the front
     else:
@@ -452,9 +458,14 @@ def analyze(steps: list[Step]) -> Structure:
             errors.setdefault(i, "No image yet - double-click the step to capture it")
         if s.type in (T.IF_TEXT, T.FIND_TEXT) and not str(s.params.get("text", "")).strip():
             errors.setdefault(i, "No text to look for")
+        if s.type == T.READ_TEXT:
+            if not re.fullmatch(r"[A-Za-z_]\w*", str(s.params.get("var", "")).strip().lstrip("$")):
+                errors.setdefault(i, "Needs a variable name (letters, digits, _)")
+            elif s.params.get("region_mode") == "region" and not all(s.params.get("region", [0, 0, 0, 0])[2:]):
+                errors.setdefault(i, "No area to read - double-click the step and draw around the number")
         if s.type == T.FOCUS_WINDOW and not str(s.params.get("window", "")).strip():
             errors.setdefault(i, "No window name")
-        if (s.type in IMAGE_TYPES | {T.IF_TEXT, T.FIND_TEXT} and s.params.get("region_mode") == "window"
+        if (s.type in IMAGE_TYPES | {T.IF_TEXT, T.FIND_TEXT, T.READ_TEXT} and s.params.get("region_mode") == "window"
                 and not str(s.params.get("region_window", "")).strip()):
             errors.setdefault(i, "Search region 'Window' needs a window name")
     return Structure(depth, errors, labels, if_map, else_map, rep_end, end_rep, break_end)

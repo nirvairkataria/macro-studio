@@ -75,7 +75,9 @@ MENU_IMAGE = [("Search for image (find + click)", T.FIND_IMAGE, {}), ("If image 
               ("If image NOT found", T.IF_IMAGE, {"negate": True}), None,
               ("If pixel color", T.IF_PIXEL, {}), None,
               ("Search for text (find + click, OCR)", T.FIND_TEXT, {}), ("If text found (OCR)", T.IF_TEXT, {}),
-              ("If text NOT found (OCR)", T.IF_TEXT, {"negate": True})]
+              ("If text NOT found (OCR)", T.IF_TEXT, {"negate": True}), None,
+              ("Read number into a variable (OCR)", T.READ_TEXT, {}),
+              ("Read text into a variable (OCR)", T.READ_TEXT, {"numbers": False})]
 MENU_LOGIC = [("If variable", T.IF_VAR, {}), ("Else", T.ELSE, {}), ("End if", T.ENDIF, {}), None,
               ("Repeat", T.REPEAT, {}), ("End repeat", T.END_REPEAT, {}), ("Break loop", T.BREAK, {}), None,
               ("Label", T.LABEL, {}), ("Goto label", T.GOTO, {}), ("Set variable", T.SET_VAR, {})]

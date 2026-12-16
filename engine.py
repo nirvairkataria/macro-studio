@@ -440,6 +440,30 @@ class PlaybackEngine(QThread):
                 self.match_found.emit(res)
         return res
 
+    def _read_value(self, i: int, s: Step):
+        """READ NUMBER / READ TEXT: OCR the area into $var. $found = 1 when it could be read; on a failed read
+        the variable keeps its previous value, so check $found before acting on it."""
+        p = s.params
+        var = str(p.get("var", "")).strip().lstrip("$") or "value"
+        tries = max(1, int(p.get("tries", 3) or 1))
+        res = None
+        for k in range(tries):
+            if k:
+                self.sleep(150, scaled=False)
+            res = vision.read_value(p, self.settings.get("ocr_engine", "auto"),
+                                    self.settings.get("tesseract_cmd", ""), screenshot=self._screenshot(p))
+            if res.ok:
+                break
+        self.vars["found"] = 1 if res.ok else 0
+        if res.ok:
+            self.vars[var] = res.value
+        if not p.get("numbers", True):
+            self.vars["ocr_text"] = str(res.value or "")[:200]
+        tries_txt = f" (try {k + 1}/{tries})" if tries > 1 and k else ""
+        self.log.emit("match" if res.ok else "warn",
+                      f"L{i + 1} ${var}: {res.summary()}{tries_txt}" + ("" if res.ok else f" - ${var} unchanged"))
+        self._emit_vars()
+
     def _match_point(self, offset_x=0, offset_y=0, radius=0):
         m = self.last_match
         x, y = m.cx + int(offset_x), m.cy + int(offset_y)
@@ -538,7 +562,8 @@ class PlaybackEngine(QThread):
                 self._step_token.wait()
                 self._check()
             else:
-                slow = s.type in (T.WAIT, T.RANDOM_WAIT, T.FIND_IMAGE, T.FIND_TEXT, T.IF_IMAGE, T.IF_TEXT, T.TYPE)
+                slow = s.type in (T.WAIT, T.RANDOM_WAIT, T.FIND_IMAGE, T.FIND_TEXT, T.IF_IMAGE, T.IF_TEXT, T.TYPE,
+                                  T.READ_TEXT)
                 self._emit_line(pc, force=slow)
             counter += 1
             if counter % 2000 == 0:
@@ -714,6 +739,8 @@ class PlaybackEngine(QThread):
         elif t == T.RANDOM_WAIT:
             lo, hi = int(p.get("min", 0)), int(p.get("max", 0))
             self.sleep(random.randint(min(lo, hi), max(lo, hi)))
+        elif t == T.READ_TEXT:
+            self._read_value(i, s)
         elif t == T.FOCUS_WINDOW:
             import windows
             name = str(p.get("window", "")).strip()

@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 
 import threading
 
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPixmap
+from PySide6.QtCore import QRegularExpression, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QKeySequence, QPixmap, QRegularExpressionValidator
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
                                QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
@@ -23,7 +24,7 @@ from hotkeys import COMMON_KEYS, normalize_key
 from models import (COMPARE_OPS, FIND_THEN, IF_TYPES, SHAPE_NAMES, STEP_INFO, Step, T, fmt_ms,
                     mask_name_for)
 from settings import HOTKEY_LABELS
-from snipper import HighlightOverlay, SnipSession, flash_match, hidden_windows, template_preview
+from snipper import HighlightOverlay, SnipSession, bgr_to_qimage, flash_match, hidden_windows, template_preview
 from theme import shape_icon, step_icon, tool_icon
 
 COORD_MIN, COORD_MAX = -32768, 32767
@@ -662,9 +663,10 @@ def find_action_params(ed) -> dict:
 
 class RegionBox(QGroupBox):
     """Desktop / monitor / custom region chooser shared by image + OCR editors."""
-    def __init__(self, editor: Editor, p: dict, title="Search region"):
+    def __init__(self, editor: Editor, p: dict, title="Search region", on_drawn=None, tip=None):
         super().__init__(title)
         self.editor = editor
+        self.on_drawn = on_drawn
         g = QGridLayout(self)
         self.r_desk = QRadioButton("Full virtual desktop")
         self.r_mon = QRadioButton("Monitor")
@@ -707,7 +709,7 @@ class RegionBox(QGroupBox):
         g.addWidget(self.rw, 2, 3)
         g.addWidget(self.rh, 2, 4)
         g.addWidget(draw, 3, 1, 1, 2)
-        g.addWidget(hint("A smaller region = much faster searches."), 3, 3, 1, 2)
+        g.addWidget(hint(tip or "A smaller region = much faster searches."), 3, 3, 1, 2)
         g.addWidget(self.r_win, 4, 0)
         g.addWidget(self.win, 4, 1, 1, 4)
         for r in (self.r_desk, self.r_mon, self.r_reg, self.r_win):
@@ -728,6 +730,8 @@ class RegionBox(QGroupBox):
             self.rw.setValue(w)
             self.rh.setValue(h)
             self.r_reg.setChecked(True)
+            if self.on_drawn:
+                QTimer.singleShot(150, self.on_drawn)
         self.editor.pick_point(got, mode="region")
 
     def apply(self, p: dict):
@@ -1674,6 +1678,97 @@ class WindowsDialog(QDialog):
         self.accept()
 
 
+class ReadTextEditor(Editor):
+    """READ NUMBER / READ TEXT: OCR a small area into a variable (e.g. the HP number on a health globe)."""
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent, use_form=False)
+        p = self.p
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        box = QGroupBox("Read")
+        f = QFormLayout(box)
+        f.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.kind = QComboBox()
+        self.kind.addItem("A number (digits only)", True)
+        self.kind.addItem("Text", False)
+        self.kind.setCurrentIndex(0 if p.get("numbers", True) else 1)
+        f.addRow("What", self.kind)
+        self.var = QLineEdit(str(p.get("var", "value")).lstrip("$"))
+        self.var.setPlaceholderText("e.g. storm_hp")
+        self.var.setValidator(QRegularExpressionValidator(QRegularExpression(r"\$?[A-Za-z_]\w*")))
+        f.addRow("Into variable  $", self.var)
+        self.tries = spin(1, 20, p.get("tries", 3))
+        self.tries.setToolTip("If the reading is unclear (animation, a damage number flying over it…) look "
+                              "again, 150 ms apart")
+        f.addRow("Tries", self.tries)
+        root.addWidget(box)
+        h = hint("Unclear reading → $found = 0 and the variable keeps its last value (never a guess).\n"
+                 "Then use it like:  IF $found == 1  →  IF $storm_hp < 2500  →  click the potion")
+        h.setToolTip("Several cleaned-up copies of the area are read and must agree on the same number")
+        root.addWidget(h)
+        self.region = RegionBox(self, p, "Area to read", on_drawn=self._test,
+                                tip="Just the number, a few pixels of margin.")
+        root.addWidget(self.region)
+        trow = QHBoxLayout()
+        tb = QPushButton(tool_icon("test", 18), "  Test")
+        tb.setObjectName("Primary")
+        tb.setToolTip("Read the area now")
+        tb.clicked.connect(self._test)
+        self.preview = QLabel()
+        self.preview.setMinimumSize(10, 10)
+        self.preview.setStyleSheet("background:#0d1015; border:1px solid #2c333f; border-radius:4px;")
+        self.preview.hide()
+        self.result = QLabel("")
+        self.result.setWordWrap(True)
+        trow.addWidget(tb)
+        trow.addWidget(self.preview)
+        trow.addWidget(self.result, 1)
+        root.addLayout(trow)
+        root.addStretch(1)
+
+    def _test(self):
+        p = self.params()
+        if p.get("region_mode") == "region" and not all(p["region"][2:]):
+            self.result.setText("Draw the area first.")
+            return
+        st = self.ctx["settings"]
+        try:
+            with hidden_windows():
+                img = vision.grab(vision.resolve_region(p))
+            res = vision.read_value(p, st.get("ocr_engine", "auto"), st.get("tesseract_cmd", ""), screenshot=img)
+            h, w = img.shape[:2]
+            f = min(4.0, 160 / max(w, 1), 48 / max(h, 1))
+            pm = QPixmap.fromImage(bgr_to_qimage(img)).scaled(max(1, int(w * f)), max(1, int(h * f)),
+                                                             Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.preview.setPixmap(pm)
+            self.preview.show()
+            var = p.get("var", "value")
+            text = f"${var} = {res.value}" if res.ok else "Could not read it - $found would be 0"
+            text += f"\n{res.summary()}"
+            if not res.ok and p.get("numbers", True):
+                text += "\nReadings: " + res.raw
+            self.result.setText(text)
+            self.result.setStyleSheet(f"color: {'#3ddc84' if res.ok else '#ffb347'}; font-weight:600")
+            main = self.ctx.get("main")
+            if main is not None:
+                main.log_message("match" if res.ok else "warn", f"Test read ${var}: {res.summary()}")
+        except Exception as e:
+            self.result.setText(f"Error: {e}")
+            self.result.setStyleSheet("color:#ff5c5c")
+
+    def validate(self):
+        if not re.fullmatch(r"[A-Za-z_]\w*", self.var.text().strip().lstrip("$")):
+            return "Enter a variable name, e.g. storm_hp"
+        if self.region.r_reg.isChecked() and (self.region.rw.value() <= 0 or self.region.rh.value() <= 0):
+            return "Draw the area to read (it has zero size)."
+
+    def params(self):
+        self.p.update(var=self.var.text().strip().lstrip("$") or "value", numbers=bool(self.kind.currentData()),
+                      tries=self.tries.value())
+        self.region.apply(self.p)
+        return self.p
+
+
 class FocusWindowEditor(Editor):
     def __init__(self, step, ctx, parent=None):
         super().__init__(step, ctx, parent)
@@ -1734,7 +1829,7 @@ EDITORS = {
     T.WAIT: WaitEditor, T.RANDOM_WAIT: RandomWaitEditor, T.LABEL: LabelEditor, T.GOTO: LabelEditor,
     T.SET_VAR: SetVarEditor, T.IF_VAR: IfVarEditor, T.IF_PIXEL: IfPixelEditor, T.IF_IMAGE: ImageEditor,
     T.FIND_IMAGE: ImageEditor, T.IF_TEXT: TextEditor, T.FIND_TEXT: TextEditor, T.REPEAT: RepeatEditor, T.LOG: LogEditor,
-    T.COMMENT: CommentEditor, T.FOCUS_WINDOW: FocusWindowEditor,
+    T.COMMENT: CommentEditor, T.FOCUS_WINDOW: FocusWindowEditor, T.READ_TEXT: ReadTextEditor,
 }
 
 
@@ -1776,7 +1871,7 @@ class StepDialog(QDialog):
         bb.rejected.connect(self.reject)
         v.addWidget(bb)
         self.setMinimumWidth(720 if step.type in (T.IF_IMAGE, T.FIND_IMAGE) else
-                             680 if step.type in (T.IF_TEXT, T.FIND_TEXT) else 520)
+                             680 if step.type in (T.IF_TEXT, T.FIND_TEXT, T.READ_TEXT) else 520)
 
     def _ok(self):
         err = self.editor.validate()
