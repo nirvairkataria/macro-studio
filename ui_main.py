@@ -1,0 +1,1572 @@
+"""
+ui_main.py - main window: ribbon toolbar, synchronized List View / Code View,
+execution log + variable inspector, record / play / step / stop wiring.
+"""
+from __future__ import annotations
+
+import html
+import json
+import os
+import time
+
+from PySide6.QtCore import (QAbstractTableModel, QByteArray, QMimeData, QModelIndex, QRect, QSize, Qt, QTimer,
+                            Signal)
+from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QGuiApplication, QKeySequence, QPainter, QPen,
+                           QPixmap, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextFormat)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDockWidget, QDoubleSpinBox, QFileDialog, QFrame,
+                               QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+                               QPushButton, QSpinBox, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+                               QTableView, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QToolButton,
+                               QVBoxLayout, QWidget)
+
+import vision
+from dsl import DSL_HELP, describe, parse_script, step_to_line, to_script
+from engine import PlaybackEngine
+from hotkeys import HotkeyManager, parse_combo
+from models import (APP_NAME, APP_VERSION, IF_TYPES, IMAGE_TYPES, NO_DIALOG_TYPES, OPENERS, STEP_INFO, Macro, Step,
+                    T, analyze, mask_name_for, steps_from_json, steps_to_json)
+from recorder import Recorder
+from settings import HOTKEY_LABELS, Settings
+from snipper import ScreenMapper, exclude_from_capture, flash_match
+from theme import ACCENT, BORDER, GREEN, MUTED, RED, YELLOW, step_icon, tool_icon
+from ui_dialogs import SettingsDialog, StepDialog
+
+MIME = "application/x-macrostudio-rows"
+CLIP_MIME = "application/x-macrostudio-steps"
+
+EXAMPLE_SCRIPT = """\
+# Example: farm loop with image detection, variables and control flow
+SET $fights = 0
+LABEL : roam_loop
+REPEAT INFINITE
+    IF IMAGE FOUND "enemy.png" [Mask: Diamond, Scale: 0.50-1.50, Tol: 20%, Region: Desktop]
+        CLICK MATCH LEFT [Random: 3]
+        WAIT RANDOM 400 900
+        SET $fights = $fights + 1
+        LOG "Fight number {$fights}"
+        GOTO : combat_loop
+    ELSE
+        KEY PRESS "w" [Hold: 800]
+        WAIT 300
+    ENDIF
+    IF $fights >= 10
+        LOG "Done - 10 fights"
+        STOP
+    ENDIF
+END REPEAT
+LABEL : combat_loop
+FIND IMAGE "pass_button.png" [Mask: Rectangle, Tol: 15%, Then: Click Left, Timeout: 15000, OnFail: Goto roam_loop]
+WAIT 1500
+GOTO : roam_loop
+"""
+
+# Insert-menu layout (ribbon groups) : (label, type, extra params)
+MENU_MOUSE = [("Mouse click", T.MOUSE, {"action": "click"}), ("Double click", T.MOUSE, {"action": "double"}),
+              ("Mouse move", T.MOUSE, {"action": "move", "x": 0, "y": 0}),
+              ("Button down", T.MOUSE, {"action": "down"}), ("Button up", T.MOUSE, {"action": "up"}),
+              ("Scroll wheel", T.MOUSE, {"action": "scroll"}), None,
+              ("Click found image", T.CLICK_MATCH, {})]
+MENU_KEY = [("Key press", T.KEY, {"action": "press"}), ("Key down", T.KEY, {"action": "down"}),
+            ("Key up", T.KEY, {"action": "up"}), None, ("Type text", T.TYPE, {})]
+MENU_WAIT = [("Wait", T.WAIT, {}), ("Random wait", T.RANDOM_WAIT, {})]
+MENU_IMAGE = [("Search for image (find + click)", T.FIND_IMAGE, {}), ("If image found", T.IF_IMAGE, {}),
+              ("If image NOT found", T.IF_IMAGE, {"negate": True}), None,
+              ("If pixel color", T.IF_PIXEL, {}), ("If text found (OCR)", T.IF_TEXT, {})]
+MENU_LOGIC = [("If variable", T.IF_VAR, {}), ("Else", T.ELSE, {}), ("End if", T.ENDIF, {}), None,
+              ("Repeat", T.REPEAT, {}), ("End repeat", T.END_REPEAT, {}), ("Break loop", T.BREAK, {}), None,
+              ("Label", T.LABEL, {}), ("Goto label", T.GOTO, {}), ("Set variable", T.SET_VAR, {})]
+MENU_MISC = [("Comment", T.COMMENT, {}), ("Log message", T.LOG, {}), ("Stop macro", T.STOP, {})]
+ALL_MENUS = [("Mouse", "mouse", MENU_MOUSE), ("Text/Key", "key", MENU_KEY), ("Wait", "wait", MENU_WAIT),
+             ("Image/OCR", "image", MENU_IMAGE), ("Logic", "logic", MENU_LOGIC), ("Misc", "misc", MENU_MISC)]
+
+
+def mono_font(size=10) -> QFont:
+    f = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+    for fam in ("Cascadia Code", "Consolas", "JetBrains Mono", "DejaVu Sans Mono"):
+        if fam in QFontDatabase.families():
+            f = QFont(fam)
+            break
+    f.setPointSize(size)
+    return f
+
+
+# --------------------------------------------------------------------------- #
+#  List view model
+# --------------------------------------------------------------------------- #
+class StepModel(QAbstractTableModel):
+    COLS = ["#", "Action", "Value", "Comment"]
+    move_requested = Signal(list, int)
+
+    def __init__(self, macro: Macro):
+        super().__init__()
+        self.macro = macro
+        self.struct = analyze(macro.steps)
+        self.current = -1
+        self._thumbs: dict = {}
+
+    def set_macro(self, macro: Macro):
+        self.macro = macro
+        self.refresh()
+
+    def refresh(self):
+        self.beginResetModel()
+        self.struct = analyze(self.macro.steps)
+        self.endResetModel()
+
+    def set_current(self, i: int):
+        old = self.current
+        self.current = i
+        for r in (old, i):
+            if 0 <= r < len(self.macro.steps):
+                self.dataChanged.emit(self.index(r, 0), self.index(r, len(self.COLS) - 1))
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.macro.steps)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.COLS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return self.COLS[section]
+        return None
+
+    def _thumb(self, name: str):
+        if not name:
+            return None
+        path = self.macro.asset_path(name)
+        try:
+            key = (path, os.path.getmtime(path))
+        except OSError:
+            return None
+        if self._thumbs.get(path, (None,))[0] != key:
+            pm = QPixmap(path)
+            if pm.isNull():
+                return None
+            if pm.height() > 22 or pm.width() > 60:
+                pm = pm.scaled(60, 22, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self._thumbs[path] = (key, pm)
+        return self._thumbs[path][1]
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        r, c = index.row(), index.column()
+        s = self.macro.steps[r]
+        err = self.struct.errors.get(r)
+        if role == Qt.DisplayRole:
+            if c == 0:
+                return str(r + 1)
+            title, detail = describe(s)
+            if c == 1:
+                return title
+            if c == 2:
+                return detail
+            if c == 3:
+                return f"⚠ {err}" if err else s.comment
+        elif role == Qt.DecorationRole:
+            if c == 1:
+                return step_icon(s.type)
+            if c == 2 and s.type in IMAGE_TYPES:
+                return self._thumb(s.params.get("template", ""))
+        elif role == Qt.ForegroundRole:
+            if c == 3 and err:
+                return QColor(RED)
+            if not s.enabled:
+                return QColor("#5d6672")
+            if c == 0:
+                return QColor(MUTED)
+            if s.type == T.COMMENT:
+                return QColor("#7f8b99")
+            if c == 1 and s.type in OPENERS | {T.ELSE, T.ENDIF, T.END_REPEAT}:
+                return QColor(STEP_INFO[s.type]["color"])
+        elif role == Qt.BackgroundRole:
+            if r == self.current:
+                return QColor(46, 125, 72, 150)
+            if err:
+                return QColor(110, 30, 38, 90)
+        elif role == Qt.FontRole:
+            f = QFont()
+            if not s.enabled:
+                f.setItalic(True)
+                f.setStrikeOut(c in (1, 2))
+            if c == 1 and s.type in OPENERS | {T.LABEL}:
+                f.setBold(True)
+            return f
+        elif role == Qt.TextAlignmentRole and c == 0:
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        elif role == Qt.ToolTipRole:
+            tip = step_to_line(s)
+            if err:
+                tip = f"⚠ {err}\n\n{tip}"
+            return tip
+        elif role == Qt.UserRole:   # indentation depth
+            return self.struct.depth[r] if r < len(self.struct.depth) else 0
+        return None
+
+    def flags(self, index):
+        if not index.isValid():
+            return Qt.ItemIsDropEnabled
+        return Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled
+
+    def supportedDropActions(self):
+        return Qt.MoveAction
+
+    def supportedDragActions(self):
+        return Qt.MoveAction
+
+    def mimeTypes(self):
+        return [MIME]
+
+    def mimeData(self, indexes):
+        rows = sorted({i.row() for i in indexes})
+        md = QMimeData()
+        md.setData(MIME, QByteArray(json.dumps(rows).encode()))
+        return md
+
+    def canDropMimeData(self, data, action, row, column, parent):
+        return data.hasFormat(MIME)
+
+    def dropMimeData(self, data, action, row, column, parent):
+        if not data.hasFormat(MIME):
+            return False
+        rows = json.loads(bytes(data.data(MIME)).decode())
+        if row == -1:
+            row = parent.row() if parent.isValid() else self.rowCount()
+        self.move_requested.emit(rows, row)
+        return False   # we moved the rows ourselves -> view must not delete anything
+
+
+class IndentDelegate(QStyledItemDelegate):
+    """Paints the Action column indented by block depth with vertical guide lines."""
+    STEP = 20
+
+    def paint(self, painter: QPainter, option, index):
+        depth = index.data(Qt.UserRole) or 0
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        style.drawPrimitive(QStyle.PE_PanelItemViewItem, opt, painter, opt.widget)
+        if depth:
+            painter.save()
+            painter.setPen(QPen(QColor(BORDER).lighter(130), 1, Qt.DotLine))
+            for d in range(depth):
+                x = opt.rect.left() + 13 + d * self.STEP
+                painter.drawLine(x, opt.rect.top(), x, opt.rect.bottom())
+            painter.restore()
+        opt.rect = opt.rect.adjusted(depth * self.STEP, 0, 0, 0)
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+
+    def sizeHint(self, option, index):
+        sz = super().sizeHint(option, index)
+        return QSize(sz.width() + (index.data(Qt.UserRole) or 0) * self.STEP, max(sz.height(), 26))
+
+
+class StepTable(QTableView):
+    def __init__(self, model: StepModel):
+        super().__init__()
+        self.setModel(model)
+        self.setItemDelegateForColumn(1, IndentDelegate(self))
+        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setDragDropOverwriteMode(False)
+        self.setDropIndicatorShown(True)
+        self.setAlternatingRowColors(True)
+        self.setShowGrid(False)
+        self.setWordWrap(False)
+        self.setIconSize(QSize(20, 20))
+        self.verticalHeader().hide()
+        self.verticalHeader().setDefaultSectionSize(27)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        h = self.horizontalHeader()
+        h.setHighlightSections(False)
+        h.setSectionResizeMode(0, QHeaderView.Fixed)
+        h.resizeSection(0, 46)
+        h.resizeSection(1, 260)
+        h.resizeSection(2, 470)
+        h.setStretchLastSection(True)
+        self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+
+    def selected_rows(self) -> list[int]:
+        return sorted({i.row() for i in self.selectionModel().selectedRows()})
+
+    def select_rows(self, rows):
+        from PySide6.QtCore import QItemSelectionModel
+        sm = self.selectionModel()
+        m = self.model()
+        rows = [r for r in rows if 0 <= r < m.rowCount()]
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        sm.clearSelection()
+        if not rows:
+            return
+        sm.setCurrentIndex(m.index(rows[0], 1), QItemSelectionModel.SelectionFlag.NoUpdate)
+        for r in rows:
+            sm.select(m.index(r, 0), flags)
+        self.scrollTo(m.index(rows[0], 1))
+
+
+# --------------------------------------------------------------------------- #
+#  Code view
+# --------------------------------------------------------------------------- #
+class DslHighlighter(QSyntaxHighlighter):
+    import re as _re
+    FLOW = _re.compile(r"\b(IF|ELSE|ENDIF|END IF|REPEAT|END REPEAT|ENDREPEAT|INFINITE|BREAK|LABEL|GOTO|STOP|NOT|"
+                       r"FOUND|MATCHES)\b")
+    ACT = _re.compile(r"\b(MOVE|CLICK|DOUBLECLICK|MOUSEDOWN|MOUSEUP|SCROLL|MATCH|KEY|PRESS|DOWN|UP|TYPE|WAIT|"
+                      r"RANDOM|FIND|IMAGE|PIXEL|AT|TEXT|SET|LOG|LEFT|RIGHT|MIDDLE|VAR)\b")
+    STR = _re.compile(r'"(?:[^"\\]|\\.)*"')
+    NUM = _re.compile(r"(?<![\w$#])-?\d+(?:\.\d+)?%?")
+    VAR = _re.compile(r"\$[A-Za-z_]\w*")
+    HEX = _re.compile(r"#[0-9A-Fa-f]{6}\b")
+    OPT = _re.compile(r"([\[,]\s*)([A-Za-z]+)(\s*:)")
+    LBL = _re.compile(r"\b(LABEL|GOTO)\s*:\s*(\S+)")
+
+    def __init__(self, doc):
+        super().__init__(doc)
+
+        def fmt(color, bold=False, italic=False):
+            f = QTextCharFormat()
+            f.setForeground(QColor(color))
+            if bold:
+                f.setFontWeight(QFont.Bold)
+            if italic:
+                f.setFontItalic(True)
+            return f
+        self.f_flow = fmt("#ff9f43", True)
+        self.f_act = fmt("#5cb8ff", True)
+        self.f_str = fmt("#e6b673")
+        self.f_num = fmt("#8ee6a0")
+        self.f_var = fmt("#ffd866")
+        self.f_opt = fmt("#4fd1c5")
+        self.f_lbl = fmt("#ffcc4d", True)
+        self.f_com = fmt("#6b7686", italic=True)
+        self.f_dis = fmt("#525a66", italic=True)
+
+    def highlightBlock(self, text):
+        st = text.lstrip()
+        if st.startswith("//"):
+            self.setFormat(0, len(text), self.f_dis)
+            return
+        if st.startswith("#"):
+            self.setFormat(0, len(text), self.f_com)
+            return
+        # trailing ; comment (outside quotes)
+        inq = False
+        end = len(text)
+        for i, ch in enumerate(text):
+            if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+                inq = not inq
+            elif ch == ";" and not inq:
+                end = i
+                self.setFormat(i, len(text) - i, self.f_com)
+                break
+        body = text[:end]
+        for rx, f in ((self.ACT, self.f_act), (self.FLOW, self.f_flow), (self.NUM, self.f_num),
+                      (self.VAR, self.f_var)):
+            for m in rx.finditer(body):
+                self.setFormat(m.start(), m.end() - m.start(), f)
+        for m in self.OPT.finditer(body):
+            self.setFormat(m.start(2), len(m.group(2)), self.f_opt)
+        for m in self.LBL.finditer(body):
+            self.setFormat(m.start(2), len(m.group(2)), self.f_lbl)
+        for m in self.HEX.finditer(body):
+            f = QTextCharFormat()
+            c = QColor(m.group(0))
+            f.setForeground(c if c.lightness() > 60 else QColor("#cccccc"))
+            f.setUnderlineStyle(QTextCharFormat.SingleUnderline)
+            f.setUnderlineColor(c)
+            f.setFontWeight(QFont.Bold)
+            self.setFormat(m.start(), len(m.group(0)), f)
+        for m in self.STR.finditer(body):
+            self.setFormat(m.start(), m.end() - m.start(), self.f_str)
+
+
+class LineNumberArea(QWidget):
+    def __init__(self, editor):
+        super().__init__(editor)
+        self.editor = editor
+
+    def sizeHint(self):
+        return QSize(self.editor.gutter_width(), 0)
+
+    def paintEvent(self, e):
+        self.editor.paint_gutter(e)
+
+
+class CodeEditor(QPlainTextEdit):
+    def __init__(self):
+        super().__init__()
+        self.setFont(mono_font(10))
+        self.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.setTabStopDistance(self.fontMetrics().horizontalAdvance(" ") * 4)
+        self.gutter = LineNumberArea(self)
+        self.error_lines: dict[int, str] = {}
+        self.current_line = -1
+        self.blockCountChanged.connect(self._upd_width)
+        self.updateRequest.connect(self._upd_area)
+        self.cursorPositionChanged.connect(self._extra)
+        self._upd_width()
+        self.highlighter = DslHighlighter(self.document())
+
+    def gutter_width(self):
+        digits = max(3, len(str(self.blockCount())))
+        return 14 + self.fontMetrics().horizontalAdvance("9") * digits
+
+    def _upd_width(self, *_):
+        self.setViewportMargins(self.gutter_width(), 0, 0, 0)
+
+    def _upd_area(self, rect, dy):
+        if dy:
+            self.gutter.scroll(0, dy)
+        else:
+            self.gutter.update(0, rect.y(), self.gutter.width(), rect.height())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        cr = self.contentsRect()
+        self.gutter.setGeometry(QRect(cr.left(), cr.top(), self.gutter_width(), cr.height()))
+
+    def paint_gutter(self, e):
+        p = QPainter(self.gutter)
+        p.fillRect(e.rect(), QColor("#0f1217"))
+        block = self.firstVisibleBlock()
+        n = block.blockNumber()
+        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
+        bottom = top + round(self.blockBoundingRect(block).height())
+        while block.isValid() and top <= e.rect().bottom():
+            if block.isVisible() and bottom >= e.rect().top():
+                if (n + 1) in self.error_lines:
+                    p.fillRect(0, top, self.gutter.width(), bottom - top, QColor(140, 40, 48, 160))
+                p.setPen(QColor("#e3e8ef") if n == self.textCursor().blockNumber() else QColor("#4d5663"))
+                p.drawText(0, top, self.gutter.width() - 6, self.fontMetrics().height(), Qt.AlignRight, str(n + 1))
+            block = block.next()
+            top = bottom
+            bottom = top + round(self.blockBoundingRect(block).height())
+            n += 1
+
+    def set_errors(self, errors: dict[int, str]):
+        self.error_lines = errors
+        self._extra()
+        self.gutter.update()
+
+    def _extra(self):
+        sels = []
+        cur = QTextEdit.ExtraSelection()
+        cur.format.setBackground(QColor(255, 255, 255, 10))
+        cur.format.setProperty(QTextFormat.FullWidthSelection, True)
+        cur.cursor = self.textCursor()
+        cur.cursor.clearSelection()
+        sels.append(cur)
+        doc = self.document()
+        for ln in self.error_lines:
+            b = doc.findBlockByNumber(ln - 1)
+            if not b.isValid():
+                continue
+            s = QTextEdit.ExtraSelection()
+            s.format.setUnderlineStyle(QTextCharFormat.WaveUnderline)
+            s.format.setUnderlineColor(QColor(RED))
+            s.format.setBackground(QColor(120, 30, 40, 70))
+            s.format.setProperty(QTextFormat.FullWidthSelection, True)
+            c = QTextCursor(b)
+            c.select(QTextCursor.LineUnderCursor)
+            s.cursor = c
+            sels.append(s)
+        if 0 <= self.current_line:
+            b = doc.findBlockByNumber(self.current_line)
+            if b.isValid():
+                s = QTextEdit.ExtraSelection()
+                s.format.setBackground(QColor(46, 125, 72, 120))
+                s.format.setProperty(QTextFormat.FullWidthSelection, True)
+                s.cursor = QTextCursor(b)
+                sels.append(s)
+        self.setExtraSelections(sels)
+        self.gutter.update()
+
+    def keyPressEvent(self, e):
+        # auto-indent new lines like the previous line
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            line = self.textCursor().block().text()
+            indent = line[:len(line) - len(line.lstrip())]
+            if line.strip().upper().startswith(("IF ", "ELSE", "REPEAT")):
+                indent += "    "
+            super().keyPressEvent(e)
+            self.insertPlainText(indent)
+            return
+        if e.key() == Qt.Key_Tab:
+            self.insertPlainText("    ")
+            return
+        super().keyPressEvent(e)
+
+
+# --------------------------------------------------------------------------- #
+#  Recording badge
+# --------------------------------------------------------------------------- #
+class RecordingBadge(QWidget):
+    stop_clicked = Signal()
+
+    def __init__(self, hotkey: str):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setStyleSheet(f"QWidget#Badge {{ background:#1b1f27; border:1px solid {RED}; border-radius:10px; }}")
+        w = QWidget(self)
+        w.setObjectName("Badge")
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(12, 6, 8, 6)
+        self.dot = QLabel("●")
+        self.dot.setStyleSheet(f"color:{RED}; font-size:14pt;")
+        self.label = QLabel(f"Recording…  press {hotkey.upper()} to stop")
+        self.label.setStyleSheet("font-weight:600;")
+        self.count = QLabel("0 events")
+        self.count.setStyleSheet(f"color:{MUTED};")
+        b = QPushButton(tool_icon("stop", 16), " Stop")
+        b.clicked.connect(self.stop_clicked.emit)
+        for x in (self.dot, self.label, self.count, b):
+            lay.addWidget(x)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(w)
+        self.adjustSize()
+        scr = QGuiApplication.primaryScreen().availableGeometry()
+        self.move(scr.center().x() - self.width() // 2, scr.top() + 8)
+        self._blink = QTimer(self)
+        self._blink.timeout.connect(lambda: self.dot.setVisible(not self.dot.isVisible()))
+        self._blink.start(500)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        exclude_from_capture(self)
+
+    def set_count(self, n):
+        self.count.setText(f"{n} events")
+
+
+# --------------------------------------------------------------------------- #
+#  Main window
+# --------------------------------------------------------------------------- #
+class MainWindow(QMainWindow):
+    def __init__(self, settings: Settings | None = None):
+        super().__init__()
+        self.settings = settings or Settings()
+        self.macro = Macro()
+        self.dirty = False
+        self.undo_stack: list[str] = []
+        self.redo_stack: list[str] = []
+        self.engine: PlaybackEngine | None = None
+        self.recorder: Recorder | None = None
+        self.badge: RecordingBadge | None = None
+        self.state = "idle"
+        self._code_syncing = False
+        self._code_has_errors = False
+        self._code_edit_started = False
+        self._last_flash = 0.0
+        self._was_minimized = False
+
+        self.setWindowTitle(APP_NAME)
+        self.resize(1280, 820)
+        self.setWindowIcon(tool_icon("record", 64))
+
+        self.model = StepModel(self.macro)
+        self.model.move_requested.connect(self.move_rows)
+        self.table = StepTable(self.model)
+        self.table.doubleClicked.connect(lambda idx: self.edit_row(idx.row()))
+        self.table.customContextMenuRequested.connect(self._context_menu)
+
+        self.code = CodeEditor()
+        self.code.textChanged.connect(self._code_changed)
+        self.code_timer = QTimer(self)
+        self.code_timer.setSingleShot(True)
+        self.code_timer.setInterval(450)
+        self.code_timer.timeout.connect(self._parse_code)
+        self.code_status = QLabel()
+        self.code_status.setWordWrap(True)
+        self.code_status.setTextFormat(Qt.RichText)
+
+        self._build_actions()
+        self._build_menu()
+        ribbon = self._build_ribbon()
+
+        # workspace tabs
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.table, tool_icon("list", 18), "List View")
+        code_wrap = QWidget()
+        cv = QVBoxLayout(code_wrap)
+        cv.setContentsMargins(6, 6, 6, 6)
+        cv.addWidget(self.code, 1)
+        cv.addWidget(self.code_status)
+        self.tabs.addTab(code_wrap, tool_icon("code", 18), "Code View")
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self._prev_tab = 0
+
+        central = QWidget()
+        v = QVBoxLayout(central)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+        v.addWidget(ribbon)
+        tw = QWidget()
+        tl = QVBoxLayout(tw)
+        tl.setContentsMargins(8, 8, 8, 0)
+        tl.addWidget(self.tabs)
+        v.addWidget(tw, 1)
+        self.setCentralWidget(central)
+
+        self._build_dock()
+        self._build_status()
+
+        self.hotkeys = HotkeyManager(self.settings["hotkeys"], self)
+        self.hotkeys.triggered.connect(self._on_hotkey)
+        self.hotkeys.start()
+        if self.hotkeys.error:
+            self.log_message("warn", f"Global hotkeys unavailable: {self.hotkeys.error}")
+
+        self._update_title()
+        self._update_state_ui()
+        self.log_message("info", f"{APP_NAME} {APP_VERSION} ready. Hotkeys: " + self._hotkey_summary())
+        try:
+            mons = vision.monitors()[1:]
+            self.log_message("info", "Monitors: " + "; ".join(
+                f"#{i} {m['width']}×{m['height']} @({m['left']},{m['top']})" for i, m in enumerate(mons, 1)))
+        except Exception as e:
+            self.log_message("warn", f"Screen capture not available: {e}")
+
+    # ------------------------------------------------------------------ build
+    def _act(self, text, slot, shortcut=None, icon=None, tip=None):
+        a = QAction(text, self)
+        if icon:
+            a.setIcon(tool_icon(icon, 20) if isinstance(icon, str) else icon)
+        if shortcut:
+            a.setShortcut(QKeySequence(shortcut))
+            a.setShortcutContext(Qt.WindowShortcut)
+        if tip:
+            a.setToolTip(tip)
+        a.triggered.connect(slot)
+        return a
+
+    def _build_actions(self):
+        self.a_new = self._act("New", self.new_macro, "Ctrl+N")
+        self.a_open = self._act("Open…", self.open_macro, "Ctrl+O", "folder")
+        self.a_save = self._act("Save", self.save_macro, "Ctrl+S")
+        self.a_saveas = self._act("Save As…", self.save_macro_as, "Ctrl+Shift+S")
+        self.a_export = self._act("Export script (.txt)…", self.export_script)
+        self.a_quit = self._act("Exit", self.close)
+        self.a_undo = self._act("Undo", self.undo, "Ctrl+Z")
+        self.a_redo = self._act("Redo", self.redo, "Ctrl+Y")
+        self.a_cut = self._act("Cut", self.cut_rows, "Ctrl+X")
+        self.a_copy = self._act("Copy", self.copy_rows, "Ctrl+C")
+        self.a_paste = self._act("Paste", self.paste_rows, "Ctrl+V")
+        self.a_edit = self._act("Edit step…", lambda: self.edit_row(self._cur_row()), "Return", "edit")
+        self.a_delete = self._act("Delete", self.delete_selected, "Delete", "delete")
+        self.a_dup = self._act("Duplicate", self.duplicate_selected, "Ctrl+D", "dup")
+        self.a_toggle = self._act("Enable / disable", self.toggle_selected, "Ctrl+/", "toggle")
+        self.a_up = self._act("Move up", lambda: self.shift_selected(-1), "Ctrl+Up", "up")
+        self.a_down = self._act("Move down", lambda: self.shift_selected(1), "Ctrl+Down", "down")
+        self.a_selall = self._act("Select all", lambda: self.table.selectAll(), "Ctrl+A")
+        self.a_settings = self._act("Settings…", self.open_settings, "Ctrl+,", "settings")
+        for a in (self.a_edit, self.a_delete, self.a_cut, self.a_copy, self.a_paste, self.a_selall, self.a_dup,
+                  self.a_toggle, self.a_up, self.a_down):
+            a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
+            self.table.addAction(a)
+
+    def _build_menu(self):
+        mb = self.menuBar()
+        fm = mb.addMenu("&File")
+        fm.addActions([self.a_new, self.a_open])
+        self.recent_menu = fm.addMenu("Open recent")
+        self.recent_menu.aboutToShow.connect(self._fill_recent)
+        fm.addSeparator()
+        fm.addActions([self.a_save, self.a_saveas, self.a_export])
+        fm.addSeparator()
+        fm.addAction(self.a_settings)
+        fm.addSeparator()
+        fm.addAction(self.a_quit)
+        em = mb.addMenu("&Edit")
+        em.addActions([self.a_undo, self.a_redo])
+        em.addSeparator()
+        em.addActions([self.a_cut, self.a_copy, self.a_paste, self.a_selall])
+        em.addSeparator()
+        em.addActions([self.a_edit, self.a_dup, self.a_toggle, self.a_delete, self.a_up, self.a_down])
+        im = mb.addMenu("&Insert")
+        for label, icon, items in ALL_MENUS:
+            sub = im.addMenu(tool_icon(icon, 18), label)
+            self._fill_insert_menu(sub, items)
+        pm = mb.addMenu("&Playback")
+        pm.addAction(self._act("Play", lambda: self.play(), icon="play"))
+        pm.addAction(self._act("Play from selected line", lambda: self.play(self._cur_row(0))))
+        pm.addAction(self._act("Step single line", self.step_line, icon="step"))
+        pm.addAction(self._act("Pause / resume", self.toggle_pause, icon="pause"))
+        pm.addAction(self._act("Stop", self.stop_all, icon="stop"))
+        pm.addSeparator()
+        pm.addAction(self._act("Record", self.toggle_record, icon="record"))
+        hm = mb.addMenu("&Help")
+        hm.addAction(self._act("Code View syntax…", self.show_syntax))
+        hm.addAction(self._act("Load example macro", self.load_example))
+        hm.addAction(self._act("About", self.about))
+
+    def _fill_insert_menu(self, menu: QMenu, items):
+        for it in items:
+            if it is None:
+                menu.addSeparator()
+                continue
+            label, typ, extra = it
+            a = menu.addAction(step_icon(typ), label)
+            a.triggered.connect(lambda _=False, t=typ, e=extra: self.insert_new(t, e))
+
+    def _big_button(self, text, icon, slot=None, menu=None, popup=QToolButton.InstantPopup, tip=None):
+        b = QToolButton()
+        b.setObjectName("Big")
+        b.setText(text)
+        b.setIcon(tool_icon(icon, 34))
+        b.setIconSize(QSize(30, 30))
+        b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        b.setAutoRaise(True)
+        if tip:
+            b.setToolTip(tip)
+        if slot:
+            b.clicked.connect(slot)
+        if menu:
+            b.setMenu(menu)
+            b.setPopupMode(popup)
+        return b
+
+    def _small_button(self, action: QAction):
+        b = QToolButton()
+        b.setObjectName("Small")
+        b.setDefaultAction(action)
+        b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        b.setIconSize(QSize(16, 16))
+        b.setAutoRaise(True)
+        return b
+
+    def _group(self, label, widgets) -> QWidget:
+        g = QWidget()
+        v = QVBoxLayout(g)
+        v.setContentsMargins(6, 4, 6, 2)
+        v.setSpacing(2)
+        h = QHBoxLayout()
+        h.setSpacing(2)
+        for w in widgets:
+            if isinstance(w, QWidget):
+                h.addWidget(w)
+            else:
+                h.addLayout(w)
+        v.addLayout(h, 1)
+        l = QLabel(label)
+        l.setObjectName("RibbonGroupLabel")
+        l.setAlignment(Qt.AlignCenter)
+        v.addWidget(l)
+        return g
+
+    def _sep(self):
+        f = QFrame()
+        f.setObjectName("RibbonSep")
+        f.setFixedWidth(1)
+        return f
+
+    def _build_ribbon(self) -> QWidget:
+        r = QWidget()
+        r.setObjectName("Ribbon")
+        h = QHBoxLayout(r)
+        h.setContentsMargins(6, 4, 6, 2)
+        h.setSpacing(4)
+
+        play_menu = QMenu(self)
+        play_menu.addAction(self._act("Play from start", lambda: self.play(0)))
+        play_menu.addAction(self._act("Play from selected line", lambda: self.play(self._cur_row(0))))
+        play_menu.addAction(self._act("Step single line", self.step_line))
+        self.b_play = self._big_button("Play", "play", lambda: self.play(), play_menu, QToolButton.MenuButtonPopup,
+                                       "Play the macro (or resume when paused)")
+        self.b_record = self._big_button("Record", "record", self.toggle_record,
+                                         tip="Record mouse and keyboard actions")
+        self.b_pause = self._big_button("Pause", "pause", self.toggle_pause, tip="Pause / resume playback")
+        self.b_step = self._big_button("Step", "step", self.step_line, tip="Execute one line, then pause")
+        self.b_stop = self._big_button("Stop", "stop", self.stop_all, tip="Stop playback / recording")
+
+        speed_w = QWidget()
+        sv = QVBoxLayout(speed_w)
+        sv.setContentsMargins(4, 0, 4, 0)
+        sv.setSpacing(3)
+        self.speed = QDoubleSpinBox()
+        self.speed.setRange(0.1, 20.0)
+        self.speed.setSingleStep(0.25)
+        self.speed.setValue(1.0)
+        self.speed.setSuffix(" x")
+        self.speed.setToolTip("Playback speed multiplier (scales all waits)")
+        self.speed.valueChanged.connect(lambda v: self.engine and self.engine.set_speed(v))
+        self.loops = QSpinBox()
+        self.loops.setRange(0, 1_000_000)
+        self.loops.setValue(1)
+        self.loops.setSpecialValueText("∞ loop")
+        self.loops.setSuffix(" ×")
+        self.loops.setToolTip("How many times to play the whole macro (0 = forever)")
+        for lab, w in (("Speed", self.speed), ("Repeat", self.loops)):
+            row = QHBoxLayout()
+            ll = QLabel(lab)
+            ll.setObjectName("Hint")
+            ll.setFixedWidth(44)
+            row.addWidget(ll)
+            row.addWidget(w)
+            sv.addLayout(row)
+
+        h.addWidget(self._group("Playback", [self.b_play, self.b_record, self.b_pause, self.b_step, self.b_stop,
+                                             speed_w]))
+        h.addWidget(self._sep())
+        add_buttons = []
+        for label, icon, items in ALL_MENUS:
+            m = QMenu(self)
+            self._fill_insert_menu(m, items)
+            add_buttons.append(self._big_button(label, icon, menu=m, tip=f"Insert a {label.lower()} action"))
+        h.addWidget(self._group("Add Action", add_buttons))
+        h.addWidget(self._sep())
+        col1 = QVBoxLayout()
+        col1.setSpacing(0)
+        for a in (self.a_edit, self.a_delete, self.a_dup):
+            col1.addWidget(self._small_button(a))
+        col2 = QVBoxLayout()
+        col2.setSpacing(0)
+        for a in (self.a_toggle, self.a_up, self.a_down):
+            col2.addWidget(self._small_button(a))
+        h.addWidget(self._group("Edit", [col1, col2]))
+        h.addWidget(self._sep())
+        h.addWidget(self._group("Tools", [self._big_button("Settings", "settings", self.open_settings,
+                                                            tip="Hotkeys, input backend, recording options")]))
+        h.addStretch(1)
+        return r
+
+    def _build_dock(self):
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(5000)
+        self.log.setFont(mono_font(9))
+        self.vars = QTableWidget(0, 2)
+        self.vars.setHorizontalHeaderLabels(["Variable", "Value"])
+        self.vars.verticalHeader().hide()
+        self.vars.horizontalHeader().setStretchLastSection(True)
+        self.vars.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.vars.setAlternatingRowColors(True)
+        self.match_label = QLabel("Last match: –")
+        self.match_label.setObjectName("Hint")
+        self.match_label.setWordWrap(True)
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.addWidget(self.vars, 1)
+        rv.addWidget(self.match_label)
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        lh = QHBoxLayout()
+        lab = QLabel("Execution log")
+        lab.setObjectName("Hint")
+        clr = QPushButton("Clear")
+        clr.setFixedHeight(24)
+        clr.clicked.connect(self.log.clear)
+        lh.addWidget(lab)
+        lh.addStretch(1)
+        lh.addWidget(clr)
+        lv.addLayout(lh)
+        lv.addWidget(self.log, 1)
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(left)
+        split.addWidget(right)
+        split.setSizes([800, 360])
+        self.dock = QDockWidget("Execution Log && Variable Inspector", self)
+        self.dock.setObjectName("LogDock")
+        self.dock.setWidget(split)
+        self.dock.setFeatures(QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetMovable
+                              | QDockWidget.DockWidgetFloatable)
+        self.addDockWidget(Qt.BottomDockWidgetArea, self.dock)
+        self.resizeDocks([self.dock], [210], Qt.Vertical)
+        vm = self.menuBar().addMenu("&View")
+        vm.addAction(self.dock.toggleViewAction())
+
+    def _build_status(self):
+        sb = self.statusBar()
+        self.st_state = QLabel()
+        self.st_line = QLabel()
+        self.st_hot = QLabel()
+        self.st_hot.setObjectName("Hint")
+        sb.addWidget(self.st_state)
+        sb.addWidget(self.st_line, 1)
+        sb.addPermanentWidget(self.st_hot)
+        self.st_hot.setText(self._hotkey_summary())
+
+    def _hotkey_summary(self):
+        hk = self.settings["hotkeys"]
+        names = {"record": "Record", "play": "Play", "pause": "Pause", "stop": "Stop", "step": "Step"}
+        return "   ".join(f"{hk[a].upper()} {n}" for a, n in names.items() if hk.get(a))
+
+    # ------------------------------------------------------------ helpers
+    def _cur_row(self, default=-1):
+        rows = self.table.selected_rows()
+        if rows:
+            return rows[0]
+        idx = self.table.currentIndex()
+        return idx.row() if idx.isValid() else default
+
+    def _labels(self):
+        return [s.params.get("name", "") for s in self.macro.steps if s.type == T.LABEL and s.params.get("name")]
+
+    def _ctx(self):
+        return {"macro": self.macro, "labels": self._labels(), "settings": self.settings.data, "main": self}
+
+    def log_message(self, level: str, msg: str):
+        colors = {"info": "#9aa4b2", "ok": GREEN, "warn": YELLOW, "error": RED, "match": "#5cb8ff"}
+        ts = time.strftime("%H:%M:%S")
+        self.log.appendHtml(f'<span style="color:#4d5663">{ts}</span> '
+                            f'<span style="color:{colors.get(level, "#ccc")}">{html.escape(msg)}</span>')
+        if level == "match":
+            self.match_label.setText("Last match: " + msg)
+
+    def _update_title(self):
+        name = self.macro.name if self.macro.path else "Untitled"
+        self.setWindowTitle(f"{APP_NAME} – {name}{' *' if self.dirty else ''}")
+
+    def _set_dirty(self):
+        self.dirty = True
+        self._update_title()
+
+    # ---------------------------------------------------- undo & mutation core
+    def _snapshot(self):
+        return steps_to_json(self.macro.steps)
+
+    def push_undo(self):
+        self.undo_stack.append(self._snapshot())
+        if len(self.undo_stack) > 200:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+
+    def _restore(self, snap: str):
+        self.macro.steps = steps_from_json(snap)
+        self.model_changed()
+
+    def undo(self):
+        if self._is_code_tab():
+            self.code.undo()
+            return
+        if not self.undo_stack:
+            return
+        self.redo_stack.append(self._snapshot())
+        self._restore(self.undo_stack.pop())
+
+    def redo(self):
+        if self._is_code_tab():
+            self.code.redo()
+            return
+        if not self.redo_stack:
+            return
+        self.undo_stack.append(self._snapshot())
+        self._restore(self.redo_stack.pop())
+
+    def model_changed(self, select=None):
+        """Call after any change to self.macro.steps made outside the code view."""
+        self.model.refresh()
+        if select is not None:
+            self.table.select_rows(select)
+        self._set_dirty()
+        if self._is_code_tab():
+            self._load_code_from_model()
+        n_err = len(self.model.struct.errors)
+        self.st_line.setText(f"{len(self.macro.steps)} steps" + (f"   ⚠ {n_err} problem(s)" if n_err else ""))
+
+    def _insert_pos(self):
+        rows = self.table.selected_rows()
+        return rows[-1] + 1 if rows else len(self.macro.steps)
+
+    def insert_steps(self, steps: list[Step], at: int | None = None):
+        if not steps:
+            return
+        self.push_undo()
+        at = self._insert_pos() if at is None else at
+        self.macro.steps[at:at] = steps
+        self.model_changed(select=list(range(at, at + len(steps))))
+
+    def insert_new(self, typ: str, extra: dict | None = None):
+        if self.state != "idle":
+            return
+        step = Step.new(typ, **(extra or {}))
+        if typ not in NO_DIALOG_TYPES:
+            dlg = StepDialog(step, self._ctx(), self, "Add")
+            if not dlg.exec():
+                return
+            step = dlg.result_step()
+        rows = self.table.selected_rows()
+        closer = Step.new(T.ENDIF) if typ in IF_TYPES else Step.new(T.END_REPEAT) if typ == T.REPEAT else None
+        if closer and len(rows) > 1 and rows == list(range(rows[0], rows[-1] + 1)):
+            # wrap the selected block
+            self.push_undo()
+            self.macro.steps.insert(rows[-1] + 1, closer)
+            self.macro.steps.insert(rows[0], step)
+            self.model_changed(select=[rows[0]])
+            return
+        self.insert_steps([step, closer] if closer else [step])
+        if closer:
+            self.table.select_rows([self._insert_pos() - 2])
+
+    def edit_row(self, row: int):
+        if not (0 <= row < len(self.macro.steps)) or self.state != "idle":
+            return
+        step = self.macro.steps[row]
+        dlg = StepDialog(step.clone(), self._ctx(), self)
+        if dlg.exec():
+            self.push_undo()
+            self.macro.steps[row] = dlg.result_step()
+            self.model_changed(select=[row])
+
+    def _expand_partners(self, rows: set[int]) -> set[int]:
+        st = self.model.struct
+        out = set(rows)
+        for r in rows:
+            if r in st.if_map:
+                e, end = st.if_map[r]
+                out.add(end)
+                if e is not None:
+                    out.add(e)
+            elif r in st.rep_end:
+                out.add(st.rep_end[r])
+            elif r in st.end_rep:
+                out.add(st.end_rep[r])
+            elif self.macro.steps[r].type == T.ENDIF:
+                for o, (e, end) in st.if_map.items():
+                    if end == r:
+                        out.add(o)
+                        if e is not None:
+                            out.add(e)
+        return out
+
+    def delete_selected(self):
+        if self._is_code_tab() or self.state != "idle":
+            return
+        rows = set(self.table.selected_rows())
+        if not rows:
+            return
+        rows = self._expand_partners(rows)
+        self.push_undo()
+        for r in sorted(rows, reverse=True):
+            del self.macro.steps[r]
+        nxt = min(min(rows), len(self.macro.steps) - 1)
+        self.model_changed(select=[nxt] if nxt >= 0 else [])
+
+    def duplicate_selected(self):
+        rows = self.table.selected_rows()
+        if not rows:
+            return
+        copies = [self.macro.steps[r].clone() for r in rows]
+        self.insert_steps(copies, rows[-1] + 1)
+
+    def toggle_selected(self):
+        rows = self.table.selected_rows()
+        if not rows:
+            return
+        st = self.model.struct
+        targets = set()
+        for r in rows:
+            a, b = st.block_range(r)
+            targets.update(range(a, b + 1))
+        new_state = not self.macro.steps[rows[0]].enabled
+        self.push_undo()
+        for r in targets:
+            self.macro.steps[r].enabled = new_state
+        self.model_changed(select=rows)
+
+    def move_rows(self, rows: list[int], target: int):
+        rows = sorted(set(rows))
+        if not rows:
+            return
+        moving = [self.macro.steps[r] for r in rows]
+        before = sum(1 for r in rows if r < target)
+        self.push_undo()
+        for r in reversed(rows):
+            del self.macro.steps[r]
+        t = max(0, min(len(self.macro.steps), target - before))
+        self.macro.steps[t:t] = moving
+        self.model_changed(select=list(range(t, t + len(moving))))
+
+    def shift_selected(self, d: int):
+        rows = self.table.selected_rows()
+        if not rows:
+            return
+        if d < 0 and rows[0] == 0 or d > 0 and rows[-1] >= len(self.macro.steps) - 1:
+            return
+        target = rows[0] - 1 if d < 0 else rows[-1] + 2
+        self.move_rows(rows, target)
+
+    def copy_rows(self):
+        if self._is_code_tab():
+            self.code.copy()
+            return
+        rows = self.table.selected_rows()
+        if not rows:
+            return
+        steps = [self.macro.steps[r] for r in rows]
+        md = QMimeData()
+        md.setData(CLIP_MIME, QByteArray(steps_to_json(steps).encode()))
+        md.setText(to_script(steps))
+        QApplication.clipboard().setMimeData(md)
+
+    def cut_rows(self):
+        if self._is_code_tab():
+            self.code.cut()
+            return
+        self.copy_rows()
+        rows = self.table.selected_rows()
+        if rows:
+            self.push_undo()
+            for r in reversed(rows):
+                del self.macro.steps[r]
+            self.model_changed(select=[min(rows[0], len(self.macro.steps) - 1)])
+
+    def paste_rows(self):
+        if self._is_code_tab():
+            self.code.paste()
+            return
+        md = QApplication.clipboard().mimeData()
+        steps = []
+        if md.hasFormat(CLIP_MIME):
+            steps = steps_from_json(bytes(md.data(CLIP_MIME)).decode())
+        elif md.hasText():
+            steps, errs = parse_script(md.text())
+            if errs:
+                steps = []
+        if steps:
+            self.insert_steps(steps)
+
+    def _context_menu(self, pos):
+        idx = self.table.indexAt(pos)
+        m = QMenu(self)
+        if idx.isValid():
+            r = idx.row()
+            if r not in self.table.selected_rows():
+                self.table.select_rows([r])
+            m.addAction(self.a_edit)
+            m.addAction(self.a_dup)
+            s = self.macro.steps[r]
+            self.a_toggle.setText("Enable step" if not s.enabled else "Disable / comment out")
+            m.addAction(self.a_toggle)
+            m.addAction(self.a_delete)
+            m.addSeparator()
+            m.addAction(tool_icon("play", 18), "Run from here", lambda: self.play(r))
+            m.addAction(tool_icon("test", 18), "Test this step", lambda: self.test_step(r))
+            m.addSeparator()
+        ins = m.addMenu("Insert")
+        for label, icon, items in ALL_MENUS:
+            self._fill_insert_menu(ins.addMenu(tool_icon(icon, 18), label), items)
+        m.addSeparator()
+        m.addActions([self.a_cut, self.a_copy, self.a_paste])
+        m.exec(self.table.viewport().mapToGlobal(pos))
+        self.a_toggle.setText("Enable / disable")
+
+    # ------------------------------------------------------------ code view sync
+    def _is_code_tab(self):
+        return self.tabs.currentIndex() == 1
+
+    def _load_code_from_model(self):
+        self._code_syncing = True
+        line = self.code.textCursor().blockNumber()
+        self.code.setPlainText(to_script(self.macro.steps))
+        c = self.code.textCursor()
+        b = self.code.document().findBlockByNumber(min(line, self.code.blockCount() - 1))
+        c.setPosition(b.position())
+        self.code.setTextCursor(c)
+        self._code_syncing = False
+        self._code_has_errors = False
+        self._code_edit_started = False
+        self.code.set_errors({})
+        self._show_code_status([], self.model.struct.errors)
+
+    def _code_changed(self):
+        if self._code_syncing:
+            return
+        if not self._code_edit_started:
+            self._code_edit_started = True
+            self.push_undo()
+        self.code_timer.start()
+
+    def _parse_code(self):
+        steps, errors = parse_script(self.code.toPlainText())
+        if errors:
+            self._code_has_errors = True
+            self.code.set_errors({ln: msg for ln, msg in errors})
+            self._show_code_status(errors, {})
+            return
+        self._code_has_errors = False
+        self.code.set_errors({})
+        self.macro.steps = steps
+        self.model.refresh()
+        self._set_dirty()
+        self._show_code_status([], self.model.struct.errors)
+        self.st_line.setText(f"{len(steps)} steps")
+
+    def _show_code_status(self, syntax_errors, struct_errors):
+        if syntax_errors:
+            items = "<br>".join(f"<b>Line {ln}:</b> {html.escape(m)}" for ln, m in syntax_errors[:8])
+            more = f"<br>… and {len(syntax_errors) - 8} more" if len(syntax_errors) > 8 else ""
+            self.code_status.setObjectName("ErrorPanel")
+            self.code_status.setText(f"✖ Syntax error – the list view is NOT updated until fixed:<br>{items}{more}")
+        elif struct_errors:
+            items = "<br>".join(f"<b>Step {i + 1}:</b> {html.escape(m)}" for i, m in sorted(struct_errors.items())[:8])
+            self.code_status.setObjectName("ErrorPanel")
+            self.code_status.setText(f"⚠ Synced, but the macro has logic problems:<br>{items}")
+        else:
+            self.code_status.setObjectName("OkPanel")
+            self.code_status.setText(f"✔ In sync with the list view – {len(self.macro.steps)} steps. "
+                                     "Help → Code View syntax shows every command.")
+        self.code_status.style().unpolish(self.code_status)
+        self.code_status.style().polish(self.code_status)
+
+    def _tab_changed(self, idx):
+        if idx == 1:
+            self._load_code_from_model()
+            self.code.setFocus()
+        elif self._prev_tab == 1:
+            self.code_timer.stop()
+            self._parse_code()
+            if self._code_has_errors:
+                r = QMessageBox.question(self, "Code has errors",
+                                         "The code view contains syntax errors.\n\n"
+                                         "Discard your code changes and go back to the list view?\n"
+                                         "(No = stay in the code view and fix them)")
+                if r != QMessageBox.Yes:
+                    self.tabs.blockSignals(True)
+                    self.tabs.setCurrentIndex(1)
+                    self.tabs.blockSignals(False)
+                    return
+                self._code_has_errors = False
+            self.model.refresh()
+        self._prev_tab = idx
+
+    # ------------------------------------------------------------ files
+    def _confirm_discard(self) -> bool:
+        if not self.dirty or not self.macro.steps:
+            return True
+        r = QMessageBox.question(self, "Unsaved changes", "Save changes to the current macro?",
+                                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+        if r == QMessageBox.Save:
+            return self.save_macro()
+        return r == QMessageBox.Discard
+
+    def _set_macro(self, macro: Macro):
+        self.macro = macro
+        self.model.set_macro(macro)
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.dirty = False
+        if self._is_code_tab():
+            self._load_code_from_model()
+        self._update_title()
+        self.st_line.setText(f"{len(macro.steps)} steps")
+
+    def new_macro(self):
+        if self.state != "idle" or not self._confirm_discard():
+            return
+        self._set_macro(Macro())
+
+    def open_macro(self, path=None):
+        if self.state != "idle" or not self._confirm_discard():
+            return
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "Open macro", "", "Macro files (*.json)")
+        if not path:
+            return
+        try:
+            self._set_macro(Macro.load(path))
+            self.settings.add_recent(path)
+            self.log_message("info", f"Opened {path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Open failed", f"Could not open {path}:\n{e}")
+
+    def _fill_recent(self):
+        self.recent_menu.clear()
+        for p in self.settings.get("recent_files", []):
+            self.recent_menu.addAction(p, lambda p=p: self.open_macro(p))
+        if not self.recent_menu.actions():
+            a = self.recent_menu.addAction("(none)")
+            a.setEnabled(False)
+
+    def save_macro(self) -> bool:
+        if not self.macro.path:
+            return self.save_macro_as()
+        return self._save_to(self.macro.path)
+
+    def save_macro_as(self) -> bool:
+        path, _ = QFileDialog.getSaveFileName(self, "Save macro", f"{self.macro.name}.json", "Macro files (*.json)")
+        if not path:
+            return False
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        return self._save_to(path)
+
+    def _save_to(self, path) -> bool:
+        if self._is_code_tab():
+            self._parse_code()
+        try:
+            self.macro.save(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Save failed", str(e))
+            return False
+        self.dirty = False
+        self.settings.add_recent(path)
+        self._update_title()
+        self.log_message("ok", f"Saved {path} (images in {os.path.basename(self.macro.assets_dir)}/)")
+        return True
+
+    def export_script(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export script", f"{self.macro.name}.txt", "Text (*.txt)")
+        if path:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(to_script(self.macro.steps))
+
+    def load_example(self):
+        if self.state != "idle" or not self._confirm_discard():
+            return
+        steps, errs = parse_script(EXAMPLE_SCRIPT)
+        m = Macro(name="example", steps=steps)
+        self._set_macro(m)
+        self.log_message("info", "Example loaded. Its image steps have no pictures yet – double-click them and "
+                                 "use Capture to grab your own templates.")
+
+    # ------------------------------------------------------------ playback
+    def _set_state(self, state):
+        self.state = state
+        self._update_state_ui()
+
+    def _update_state_ui(self):
+        s = self.state
+        dot = {"idle": (MUTED, "Idle"), "playing": (GREEN, "Playing"), "paused": (YELLOW, "Paused"),
+               "stepping": (YELLOW, "Single-step (press Step)"), "recording": (RED, "Recording")}[s]
+        self.st_state.setText(f'<span style="color:{dot[0]}">●</span> {dot[1]}')
+        busy = s != "idle"
+        self.b_record.setEnabled(s in ("idle", "recording"))
+        self.b_play.setEnabled(s != "recording")
+        self.b_pause.setEnabled(s in ("playing", "paused", "stepping"))
+        self.b_stop.setEnabled(busy)
+        self.b_step.setEnabled(s in ("idle", "paused", "stepping"))
+        self.b_record.setText("Stop rec." if s == "recording" else "Record")
+        self.b_play.setText("Resume" if s in ("paused", "stepping") else "Play")
+        for a in (self.a_edit, self.a_delete, self.a_dup, self.a_toggle, self.a_up, self.a_down, self.a_paste,
+                  self.a_cut, self.a_undo, self.a_redo):
+            a.setEnabled(not busy)
+        self.table.setDragEnabled(not busy)
+        self.code.setReadOnly(busy)
+
+    def _start_engine(self, start=0, step_mode=False, test_index=None):
+        if self._is_code_tab():
+            self.code_timer.stop()
+            self._parse_code()
+            if self._code_has_errors:
+                QMessageBox.warning(self, "Cannot play", "Fix the syntax errors in the code view first.")
+                return
+        if not self.macro.steps:
+            return
+        struct = analyze(self.macro.steps)
+        if test_index is None and not struct.ok:
+            i, msg = sorted(struct.errors.items())[0]
+            self.table.select_rows([i])
+            QMessageBox.warning(self, "Macro has problems", f"Line {i + 1}: {msg}\n\nFix it before playing.")
+            return
+        eng = PlaybackEngine(self.macro.steps, self.macro.assets_dir, self.settings.snapshot(), start=start,
+                             speed=self.speed.value(), loops=self.loops.value() if test_index is None else 1,
+                             step_mode=step_mode, test_index=test_index)
+        eng.line_changed.connect(self._on_line)
+        eng.log.connect(self.log_message)
+        eng.variables_changed.connect(self._on_vars)
+        eng.match_found.connect(self._on_match)
+        eng.state_changed.connect(self._on_engine_state)
+        eng.finished_run.connect(self._on_finished)
+        self.engine = eng
+        self._set_state("stepping" if step_mode else "playing")
+        self.log_message("info", "▶ " + ("Testing step" if test_index is not None else
+                                         f"Playing from line {start + 1}") +
+                         f"  (stop: {self.settings['hotkeys'].get('stop', '').upper()})")
+        if self.settings.get("minimize_on_play") and test_index is None and not step_mode:
+            self._was_minimized = True
+            self.showMinimized()
+        eng.start()
+
+    def play(self, start: int = 0):
+        if self.state == "recording":
+            return
+        if self.engine and self.state in ("paused", "stepping"):
+            self.engine.resume()
+            return
+        if self.state != "idle":
+            return
+        self._start_engine(start=max(0, start))
+
+    def step_line(self):
+        if self.state == "recording":
+            return
+        if self.engine and self.state in ("paused", "stepping", "playing"):
+            self.engine.step_once()
+            self._set_state("stepping")
+            return
+        self._start_engine(start=max(0, self._cur_row(0)), step_mode=True)
+
+    def test_step(self, row):
+        if self.state == "idle":
+            self._start_engine(test_index=row)
+
+    def toggle_pause(self):
+        if self.engine and self.state in ("playing", "paused", "stepping"):
+            self.engine.toggle_pause()
+
+    def stop_all(self):
+        if self.state == "recording":
+            self.stop_record()
+        elif self.engine:
+            self.engine.stop()
+
+    def _on_line(self, i):
+        self.model.set_current(i)
+        if i >= 0:
+            self.table.scrollTo(self.model.index(i, 1), QAbstractItemView.EnsureVisible)
+            self.st_line.setText(f"Line {i + 1}: {describe(self.macro.steps[i])[0]}"
+                                 if i < len(self.macro.steps) else "")
+            if self._is_code_tab():
+                self.code.current_line = i
+                self.code._extra()
+        else:
+            self.code.current_line = -1
+            self.code._extra()
+
+    def _on_vars(self, d: dict):
+        self.vars.setRowCount(len(d))
+        for r, (k, v) in enumerate(sorted(d.items())):
+            self.vars.setItem(r, 0, QTableWidgetItem(f"${k}"))
+            self.vars.setItem(r, 1, QTableWidgetItem(repr(v) if isinstance(v, str) else str(v)))
+
+    def _on_match(self, res):
+        now = time.perf_counter()
+        if now - self._last_flash > 0.25:
+            self._last_flash = now
+            try:
+                flash_match(res, duration_ms=800)
+            except Exception:
+                pass
+
+    def _on_engine_state(self, s):
+        if self.state in ("playing", "paused", "stepping"):
+            self._set_state({"running": "playing", "paused": "paused", "stepping": "stepping"}.get(s, self.state))
+
+    def _on_finished(self, reason):
+        level = "error" if reason.startswith("Error") else "warn" if reason == "Stopped" else "ok"
+        self.log_message(level, f"■ {reason}")
+        self.engine = None
+        self.model.set_current(-1)
+        self._set_state("idle")
+        if self._was_minimized:
+            self._was_minimized = False
+            self.showNormal()
+            self.activateWindow()
+
+    # ------------------------------------------------------------ recording
+    def toggle_record(self):
+        if self.state == "recording":
+            self.stop_record()
+        elif self.state == "idle":
+            self.start_record()
+
+    def start_record(self):
+        from hotkeys import combo_keys
+        ignore = set()
+        for a, combo in self.settings["hotkeys"].items():
+            c = parse_combo(combo)
+            if c:
+                ignore.add(c[1])
+        self.badge = RecordingBadge(self.settings["hotkeys"].get("record", "") or "Stop")
+        self.badge.stop_clicked.connect(self.stop_record)
+        mapper = ScreenMapper()
+        badge = self.badge
+        self.recorder = Recorder(self.settings.snapshot(), ignore,
+                                 ignore_rect_fn=lambda: [mapper.widget_physical_rect(badge)])
+        self.recorder.event_count.connect(self.badge.set_count)
+        self._set_state("recording")
+        if self.settings.get("minimize_on_record", True):
+            self.showMinimized()
+        self.badge.show()
+        self.log_message("info", "● Recording started")
+        QTimer.singleShot(350, self._begin_record)
+
+    def _begin_record(self):
+        if self.state == "recording" and self.recorder and not self.recorder.recording:
+            try:
+                self.recorder.start()
+            except Exception as e:
+                self.log_message("error", f"Recording failed: {e}")
+                self.stop_record()
+
+    def stop_record(self):
+        if self.state != "recording":
+            return
+        steps = self.recorder.stop() if self.recorder else []
+        self.recorder = None
+        if self.badge:
+            self.badge.close()
+            self.badge = None
+        self._set_state("idle")
+        self.showNormal()
+        self.activateWindow()
+        if steps:
+            self.insert_steps(steps)
+        self.log_message("ok", f"■ Recording finished – {len(steps)} steps added")
+
+    # ------------------------------------------------------------ hotkeys
+    def _on_hotkey(self, action):
+        if action == "stop":
+            self.stop_all()
+        elif action == "record":
+            self.toggle_record()
+        elif action == "play":
+            self.play()
+        elif action == "pause":
+            self.toggle_pause()
+        elif action == "step":
+            self.step_line()
+
+    def open_settings(self):
+        self.hotkeys.suspended = True
+        try:
+            dlg = SettingsDialog(self.settings, self)
+            if dlg.exec():
+                self.hotkeys.set_bindings(self.settings["hotkeys"])
+                self.st_hot.setText(self._hotkey_summary())
+                self.log_message("info", "Settings saved. Hotkeys: " + self._hotkey_summary())
+        finally:
+            self.hotkeys.suspended = False
+
+    # ------------------------------------------------------------ misc
+    def show_syntax(self):
+        dlg = QMessageBox(self)
+        dlg.setWindowTitle("Code View syntax")
+        dlg.setText("<b>One step per line.</b> Indentation is automatic. Edit freely – valid code updates the "
+                    "list view instantly.")
+        dlg.setDetailedText(DSL_HELP)
+        lab = QPlainTextEdit(DSL_HELP)
+        lab.setReadOnly(True)
+        lab.setFont(mono_font(9))
+        lab.setMinimumSize(860, 420)
+        dlg.layout().addWidget(lab, dlg.layout().rowCount(), 0, 1, dlg.layout().columnCount())
+        dlg.exec()
+
+    def about(self):
+        QMessageBox.about(self, f"About {APP_NAME}",
+                          f"<h3>{APP_NAME} {APP_VERSION}</h3>"
+                          "<p>Macro recorder &amp; visual automation – PySide6, OpenCV, mss, pynput, "
+                          "pydirectinput.</p><p>Emergency stop: <b>"
+                          f"{self.settings['hotkeys'].get('stop', '').upper()}</b></p>")
+
+    def closeEvent(self, e):
+        if self.state == "recording":
+            self.stop_record()
+        if self.engine:
+            self.engine.stop()
+            self.engine.wait(2000)
+        if not self._confirm_discard():
+            e.ignore()
+            return
+        self.hotkeys.stop()
+        self.settings.save()
+        e.accept()

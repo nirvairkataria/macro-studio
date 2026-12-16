@@ -1,0 +1,1209 @@
+"""
+ui_dialogs.py - step property dialogs (one editor per step type), the Image
+step editor with capture / masks / multi-scale / region / Test Match, the
+Settings dialog and the hotkey capture widget.
+"""
+from __future__ import annotations
+
+import copy
+import os
+
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QKeySequence, QPixmap
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
+                               QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
+                               QRadioButton, QSlider, QSpinBox, QTabWidget, QToolButton, QVBoxLayout, QWidget)
+
+import vision
+from hotkeys import COMMON_KEYS, normalize_key
+from models import (COMPARE_OPS, FIND_THEN, IF_TYPES, SHAPE_NAMES, STEP_INFO, Step, T, mask_name_for)
+from settings import HOTKEY_LABELS
+from snipper import SnipSession, flash_match, hidden_windows, template_preview
+from theme import shape_icon, step_icon, tool_icon
+
+COORD_MIN, COORD_MAX = -32768, 32767
+
+
+def spin(lo=0, hi=999999, val=0, suffix="", step=1) -> QSpinBox:
+    s = QSpinBox()
+    s.setRange(lo, hi)
+    s.setValue(int(val))
+    s.setSingleStep(step)
+    if suffix:
+        s.setSuffix(suffix)
+    s.setAccelerated(True)
+    return s
+
+
+def dspin(lo, hi, val, step=0.05, decimals=2, suffix="") -> QDoubleSpinBox:
+    s = QDoubleSpinBox()
+    s.setRange(lo, hi)
+    s.setDecimals(decimals)
+    s.setSingleStep(step)
+    s.setValue(float(val))
+    if suffix:
+        s.setSuffix(suffix)
+    return s
+
+
+def hint(text) -> QLabel:
+    l = QLabel(text)
+    l.setObjectName("Hint")
+    l.setWordWrap(True)
+    return l
+
+
+# --------------------------------------------------------------------------- #
+#  Key / hotkey capture
+# --------------------------------------------------------------------------- #
+_QT_KEY_NAMES = {
+    Qt.Key_Return: "enter", Qt.Key_Enter: "enter", Qt.Key_Escape: "esc", Qt.Key_Space: "space",
+    Qt.Key_Tab: "tab", Qt.Key_Backspace: "backspace", Qt.Key_Delete: "delete", Qt.Key_Insert: "insert",
+    Qt.Key_Home: "home", Qt.Key_End: "end", Qt.Key_PageUp: "pageup", Qt.Key_PageDown: "pagedown",
+    Qt.Key_Up: "up", Qt.Key_Down: "down", Qt.Key_Left: "left", Qt.Key_Right: "right",
+    Qt.Key_Shift: "shift", Qt.Key_Control: "ctrl", Qt.Key_Alt: "alt", Qt.Key_Meta: "win",
+    Qt.Key_CapsLock: "capslock", Qt.Key_Print: "printscreen", Qt.Key_Pause: "pause",
+    Qt.Key_NumLock: "numlock", Qt.Key_ScrollLock: "scrolllock", Qt.Key_Menu: "apps",
+}
+
+
+def qt_key_name(e) -> str | None:
+    k = e.key()
+    if k in _QT_KEY_NAMES:
+        return _QT_KEY_NAMES[k]
+    if Qt.Key_F1 <= k <= Qt.Key_F24:
+        return f"f{k - Qt.Key_F1 + 1}"
+    if e.modifiers() & Qt.KeypadModifier and Qt.Key_0 <= k <= Qt.Key_9:
+        return f"num{k - Qt.Key_0}"
+    if Qt.Key_A <= k <= Qt.Key_Z or Qt.Key_0 <= k <= Qt.Key_9:
+        return chr(k).lower()
+    txt = e.text()
+    if txt and txt.isprintable():
+        return txt.lower()
+    return None
+
+
+class KeyCaptureEdit(QLineEdit):
+    """Click, then press a key (or combo). Text can also be typed manually: e.g. ctrl+shift+f12."""
+    def __init__(self, text="", combo=True, parent=None):
+        super().__init__(text, parent)
+        self.combo = combo
+        self.capturing = False
+        self.setPlaceholderText("click ⌨ then press a key…")
+
+    def start_capture(self):
+        self.capturing = True
+        self.setText("")
+        self.setPlaceholderText("press a key…")
+        self.setFocus()
+        self.grabKeyboard()
+
+    def keyPressEvent(self, e):
+        if not self.capturing:
+            return super().keyPressEvent(e)
+        name = qt_key_name(e)
+        if name in ("shift", "ctrl", "alt", "win"):
+            return   # wait for the real key; modifiers are read from e.modifiers()
+        mods = []
+        if self.combo:
+            m = e.modifiers()
+            if m & Qt.ControlModifier:
+                mods.append("ctrl")
+            if m & Qt.ShiftModifier:
+                mods.append("shift")
+            if m & Qt.AltModifier:
+                mods.append("alt")
+            if m & Qt.MetaModifier:
+                mods.append("win")
+        if name:
+            self.setText("+".join(mods + [name]))
+        self._end()
+
+    def keyReleaseEvent(self, e):
+        if self.capturing and qt_key_name(e) in ("shift", "ctrl", "alt", "win"):
+            # a lone modifier was pressed + released
+            self.setText(qt_key_name(e))
+            self._end()
+            return
+        super().keyReleaseEvent(e)
+
+    def focusOutEvent(self, e):
+        if self.capturing:
+            self._end()
+        super().focusOutEvent(e)
+
+    def _end(self):
+        self.capturing = False
+        self.releaseKeyboard()
+        self.setPlaceholderText("click ⌨ then press a key…")
+
+
+def key_capture_row(edit: KeyCaptureEdit) -> QWidget:
+    w = QWidget()
+    h = QHBoxLayout(w)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.addWidget(edit, 1)
+    b = QToolButton()
+    b.setText("⌨ Capture")
+    b.setToolTip("Press to capture the next key you press")
+    b.clicked.connect(edit.start_capture)
+    h.addWidget(b)
+    return w
+
+
+# --------------------------------------------------------------------------- #
+#  Base editor
+# --------------------------------------------------------------------------- #
+class Editor(QWidget):
+    def __init__(self, step: Step, ctx: dict, parent=None, use_form=True):
+        super().__init__(parent)
+        self.step = step
+        self.p = copy.deepcopy(step.params)
+        self.ctx = ctx   # {"macro", "labels", "settings", "main"}
+        if not use_form:
+            return
+        self.form = QFormLayout(self)
+        self.form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.form.setHorizontalSpacing(12)
+        self.form.setVerticalSpacing(8)
+
+    def params(self) -> dict:
+        return self.p
+
+    def validate(self) -> str | None:
+        return None
+
+    # helpers for coordinate picking -----------------------------------------
+    def pick_point(self, callback, mode="point"):
+        sess = SnipSession(mode, self)
+
+        def done(res):
+            if res:
+                callback(res)
+        sess.finished.connect(done)
+        sess.start()
+        self._sess = sess
+
+
+class PointRow(QWidget):
+    """x / y spin boxes + pick button + optional 'current position' checkbox."""
+    def __init__(self, editor: Editor, x, y, allow_current=False, on_pick=None):
+        super().__init__()
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        self.cur = None
+        if allow_current:
+            self.cur = QCheckBox("Current mouse position")
+            self.cur.setChecked(x is None or y is None)
+            self.cur.toggled.connect(self._toggle)
+        self.x = spin(COORD_MIN, COORD_MAX, x or 0)
+        self.y = spin(COORD_MIN, COORD_MAX, y or 0)
+        self.x.setPrefix("X ")
+        self.y.setPrefix("Y ")
+        b = QPushButton(tool_icon("pick", 18), " Pick on screen")
+        b.setToolTip("Click anywhere on screen to pick the coordinates (Esc to cancel)")
+        self.on_pick = on_pick
+
+        def picked(res):
+            self.x.setValue(res["point"][0])
+            self.y.setValue(res["point"][1])
+            if self.cur:
+                self.cur.setChecked(False)
+            if self.on_pick:
+                self.on_pick(res)
+        b.clicked.connect(lambda: editor.pick_point(picked))
+        h.addWidget(self.x)
+        h.addWidget(self.y)
+        h.addWidget(b)
+        h.addStretch(1)
+        self._toggle()
+        self.btn = b
+
+    def _toggle(self):
+        on = not (self.cur and self.cur.isChecked())
+        self.x.setEnabled(on)
+        self.y.setEnabled(on)
+
+    def value(self):
+        if self.cur and self.cur.isChecked():
+            return None, None
+        return self.x.value(), self.y.value()
+
+
+# --------------------------------------------------------------------------- #
+#  Editors per type
+# --------------------------------------------------------------------------- #
+class MouseEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        p = self.p
+        self.action = QComboBox()
+        for a, t in [("move", "Move"), ("click", "Click"), ("double", "Double click"), ("down", "Button down"),
+                     ("up", "Button up"), ("scroll", "Scroll wheel")]:
+            self.action.addItem(t, a)
+        self.action.setCurrentIndex(max(0, self.action.findData(p.get("action", "click"))))
+        self.button = QComboBox()
+        for b in ("left", "right", "middle"):
+            self.button.addItem(b.capitalize(), b)
+        self.button.setCurrentIndex(max(0, self.button.findData(p.get("button", "left"))))
+        self.pt = PointRow(self, p.get("x"), p.get("y"), allow_current=True)
+        self.amount = spin(-100, 100, p.get("amount", 3))
+        self.duration = spin(0, 60000, p.get("duration", 0), " ms", 50)
+        self.form.addRow("Action", self.action)
+        self.form.addRow("Button", self.button)
+        self.form.addRow("Position", self.pt.cur)
+        self.form.addRow("", self.pt)
+        self.form.addRow("Wheel clicks", self.amount)
+        self.form.addRow("Move duration", self.duration)
+        self.form.addRow("", hint("Coordinates are physical screen pixels across all monitors. "
+                                  "Move duration > 0 glides the cursor (looks human, helps some games)."))
+        self.action.currentIndexChanged.connect(self._upd)
+        self._upd()
+
+    def _upd(self):
+        a = self.action.currentData()
+        self.form.setRowVisible(self.button, a not in ("move", "scroll"))
+        self.form.setRowVisible(self.amount, a == "scroll")
+        self.form.setRowVisible(self.duration, a == "move")
+        if a == "move" and self.pt.cur.isChecked():
+            self.pt.cur.setChecked(False)
+        self.pt.cur.setEnabled(a != "move")
+
+    def params(self):
+        x, y = self.pt.value()
+        self.p.update(action=self.action.currentData(), button=self.button.currentData(), x=x, y=y,
+                      amount=self.amount.value(), duration=self.duration.value())
+        return self.p
+
+
+class ClickMatchEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        p = self.p
+        self.action = QComboBox()
+        for a, t in [("click", "Click"), ("double", "Double click"), ("move", "Move only")]:
+            self.action.addItem(t, a)
+        self.action.setCurrentIndex(max(0, self.action.findData(p.get("action", "click"))))
+        self.button = QComboBox()
+        for b in ("left", "right", "middle"):
+            self.button.addItem(b.capitalize(), b)
+        self.button.setCurrentIndex(max(0, self.button.findData(p.get("button", "left"))))
+        self.ox = spin(-5000, 5000, p.get("offset_x", 0), " px")
+        self.oy = spin(-5000, 5000, p.get("offset_y", 0), " px")
+        self.rnd = spin(0, 500, p.get("random", 0), " px")
+        self.form.addRow("Action", self.action)
+        self.form.addRow("Button", self.button)
+        self.form.addRow("Offset X", self.ox)
+        self.form.addRow("Offset Y", self.oy)
+        self.form.addRow("Random radius", self.rnd)
+        self.form.addRow("", hint("Clicks the centre of the image found by the most recent "
+                                  "IF IMAGE / Search for image step. A random radius makes clicks look human."))
+
+    def params(self):
+        self.p.update(action=self.action.currentData(), button=self.button.currentData(),
+                      offset_x=self.ox.value(), offset_y=self.oy.value(), random=self.rnd.value())
+        return self.p
+
+
+class KeyEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        p = self.p
+        self.action = QComboBox()
+        for a, t in [("press", "Press (down + up)"), ("down", "Key down (hold)"), ("up", "Key up (release)")]:
+            self.action.addItem(t, a)
+        self.action.setCurrentIndex(max(0, self.action.findData(p.get("action", "press"))))
+        self.key = KeyCaptureEdit(p.get("key", ""))
+        self.common = QComboBox()
+        self.common.addItem("common keys…")
+        self.common.addItems(COMMON_KEYS)
+        self.common.activated.connect(lambda i: i > 0 and self.key.setText(self.common.itemText(i)))
+        self.hold = spin(0, 600000, p.get("hold", 0), " ms", 50)
+        self.form.addRow("Action", self.action)
+        self.form.addRow("Key", key_capture_row(self.key))
+        self.form.addRow("", self.common)
+        self.form.addRow("Hold for", self.hold)
+        backend = self.ctx["settings"].get("key_backend", "directinput")
+        self.form.addRow("", hint("Combos like ctrl+c are allowed for Press. "
+                                  f"Current key backend: <b>{backend}</b> "
+                                  "(DirectInput scan codes work in games such as Wizard101; change in Settings)."))
+        self.action.currentIndexChanged.connect(
+            lambda: self.form.setRowVisible(self.hold, self.action.currentData() == "press"))
+        self.form.setRowVisible(self.hold, self.action.currentData() == "press")
+
+    def validate(self):
+        if not self.key.text().strip():
+            return "Please choose a key."
+
+    def params(self):
+        k = self.key.text().strip()
+        self.p.update(action=self.action.currentData(), key=normalize_key(k) if "+" not in k else k.lower(),
+                      hold=self.hold.value())
+        return self.p
+
+
+class TypeEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.text = QPlainTextEdit(self.p.get("text", ""))
+        self.text.setFixedHeight(90)
+        self.interval = spin(0, 5000, self.p.get("interval", 0), " ms")
+        self.form.addRow("Text", self.text)
+        self.form.addRow("Delay per char", self.interval)
+        self.form.addRow("", hint("Insert variables with {$name}. Unicode text is typed exactly."))
+
+    def params(self):
+        self.p.update(text=self.text.toPlainText(), interval=self.interval.value())
+        return self.p
+
+
+class WaitEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.ms = spin(0, 86_400_000, self.p.get("ms", 200), " ms", 50)
+        self.form.addRow("Wait", self.ms)
+        row = QHBoxLayout()
+        for v in (50, 100, 200, 500, 1000, 2000, 5000):
+            b = QPushButton(f"{v}" if v < 1000 else f"{v // 1000}s")
+            b.setFixedWidth(46)
+            b.clicked.connect(lambda _=False, v=v: self.ms.setValue(v))
+            row.addWidget(b)
+        row.addStretch(1)
+        self.form.addRow("Presets", row)
+
+    def params(self):
+        self.p["ms"] = self.ms.value()
+        return self.p
+
+
+class RandomWaitEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.mn = spin(0, 86_400_000, self.p.get("min", 200), " ms", 50)
+        self.mx = spin(0, 86_400_000, self.p.get("max", 800), " ms", 50)
+        self.form.addRow("Minimum", self.mn)
+        self.form.addRow("Maximum", self.mx)
+
+    def validate(self):
+        if self.mx.value() < self.mn.value():
+            return "Maximum must be ≥ minimum."
+
+    def params(self):
+        self.p.update(min=self.mn.value(), max=self.mx.value())
+        return self.p
+
+
+class LabelEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        if step.type == T.GOTO:
+            self.name = QComboBox()
+            self.name.setEditable(True)
+            self.name.addItems(sorted(ctx.get("labels", [])))
+            self.name.setCurrentText(self.p.get("name", ""))
+            self.form.addRow("Jump to label", self.name)
+        else:
+            self.name = QLineEdit(self.p.get("name", ""))
+            self.name.setPlaceholderText("e.g. roam_loop")
+            self.form.addRow("Label name", self.name)
+            self.form.addRow("", hint("Use GOTO to jump here. Names: letters, digits, _ and -."))
+
+    def _text(self):
+        return (self.name.currentText() if isinstance(self.name, QComboBox) else self.name.text()).strip()
+
+    def validate(self):
+        t = self._text()
+        if not t or any(c.isspace() for c in t) or ":" in t:
+            return "Label names cannot be empty or contain spaces / ':'."
+
+    def params(self):
+        self.p["name"] = self._text()
+        return self.p
+
+
+class SetVarEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.name = QLineEdit(self.p.get("name", ""))
+        self.name.setPlaceholderText("count")
+        self.expr = QLineEdit(str(self.p.get("expr", "")))
+        self.expr.setPlaceholderText("$count + 1")
+        self.form.addRow("Variable  $", self.name)
+        self.form.addRow("Value / expression", self.expr)
+        self.form.addRow("", hint("Numbers, \"strings\", true/false and math: $count + 1, $a * 2, "
+                                  "random(1, 6), $hp < 50 and $mana > 20"))
+
+    def validate(self):
+        n = self.name.text().strip().lstrip("$")
+        if not n or not (n[0].isalpha() or n[0] == "_") or not all(c.isalnum() or c == "_" for c in n):
+            return "Variable names use letters, digits and _ (not starting with a digit)."
+
+    def params(self):
+        self.p.update(name=self.name.text().strip().lstrip("$"), expr=self.expr.text().strip())
+        return self.p
+
+
+class IfVarEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.name = QLineEdit(self.p.get("name", ""))
+        self.op = QComboBox()
+        self.op.addItems(COMPARE_OPS)
+        self.op.setCurrentText(self.p.get("op", "=="))
+        self.value = QLineEdit(str(self.p.get("value", "")))
+        row = QHBoxLayout()
+        row.addWidget(QLabel("$"))
+        row.addWidget(self.name, 2)
+        row.addWidget(self.op)
+        row.addWidget(self.value, 3)
+        self.form.addRow("Condition", row)
+        self.form.addRow("", hint("The value may be an expression, e.g. $max - 1. Text compares ignore case."))
+
+    def validate(self):
+        if not self.name.text().strip().lstrip("$"):
+            return "Enter a variable name."
+
+    def params(self):
+        self.p.update(name=self.name.text().strip().lstrip("$"), op=self.op.currentText(),
+                      value=self.value.text().strip())
+        return self.p
+
+
+class ColorButton(QPushButton):
+    changed = Signal(str)
+
+    def __init__(self, color="#FFFFFF"):
+        super().__init__()
+        self.setFixedWidth(110)
+        self.clicked.connect(self._choose)
+        self.set_color(color)
+
+    def set_color(self, c):
+        self.color = c.upper()
+        fg = "#000" if QColor(c).lightness() > 128 else "#fff"
+        self.setText(self.color)
+        self.setStyleSheet(f"background:{c}; color:{fg}; border:1px solid #555; font-weight:600;")
+        self.changed.emit(self.color)
+
+    def _choose(self):
+        c = QColorDialog.getColor(QColor(self.color), self, "Pick colour")
+        if c.isValid():
+            self.set_color(c.name())
+
+
+class IfPixelEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.cond = QComboBox()
+        self.cond.addItems(["matches", "does NOT match"])
+        self.cond.setCurrentIndex(1 if self.p.get("negate") else 0)
+        self.color = ColorButton(self.p.get("color", "#FFFFFF"))
+        self.pt = PointRow(self, self.p.get("x", 0), self.p.get("y", 0),
+                           on_pick=lambda r: self.color.set_color(r["color"]))
+        self.pt.btn.setText(" Eyedropper")
+        self.tol = QSlider(Qt.Horizontal)
+        self.tol.setRange(0, 100)
+        self.tol.setValue(int(self.p.get("tolerance", 10)))
+        self.tol_l = QLabel()
+        self.tol.valueChanged.connect(lambda v: self.tol_l.setText(f"{v}%"))
+        self.tol_l.setText(f"{self.tol.value()}%")
+        tr = QHBoxLayout()
+        tr.addWidget(self.tol, 1)
+        tr.addWidget(self.tol_l)
+        self.result = QLabel("")
+        test = QPushButton(tool_icon("test", 18), " Test now")
+        test.clicked.connect(self._test)
+        self.form.addRow("Pixel at", self.pt)
+        cr = QHBoxLayout()
+        cr.addWidget(self.cond)
+        cr.addWidget(self.color)
+        cr.addStretch(1)
+        self.form.addRow("Colour", cr)
+        self.form.addRow("Tolerance", tr)
+        tr2 = QHBoxLayout()
+        tr2.addWidget(test)
+        tr2.addWidget(self.result, 1)
+        self.form.addRow("", tr2)
+        self.form.addRow("", hint("The eyedropper picks both the position and its current colour. "
+                                  "Tolerance = max difference per RGB channel."))
+
+    def _test(self):
+        try:
+            with hidden_windows():
+                rgb = vision.get_pixel(self.pt.x.value(), self.pt.y.value())
+            ok = vision.color_matches(rgb, vision.hex_to_rgb(self.color.color), self.tol.value())
+            self.result.setText(f"Screen is {vision.rgb_to_hex(rgb)} → {'MATCH' if ok else 'no match'}")
+            self.result.setStyleSheet(f"color: {'#3ddc84' if ok else '#ff5c5c'}; font-weight:600")
+        except Exception as e:
+            self.result.setText(str(e))
+
+    def params(self):
+        self.p.update(x=self.pt.x.value(), y=self.pt.y.value(), color=self.color.color,
+                      tolerance=self.tol.value(), negate=self.cond.currentIndex() == 1)
+        return self.p
+
+
+class RegionBox(QGroupBox):
+    """Desktop / monitor / custom region chooser shared by image + OCR editors."""
+    def __init__(self, editor: Editor, p: dict, title="Search region"):
+        super().__init__(title)
+        self.editor = editor
+        g = QGridLayout(self)
+        self.r_desk = QRadioButton("Full virtual desktop")
+        self.r_mon = QRadioButton("Monitor")
+        self.r_reg = QRadioButton("Custom region")
+        grp = QButtonGroup(self)
+        for r in (self.r_desk, self.r_mon, self.r_reg):
+            grp.addButton(r)
+        self.mon = QComboBox()
+        try:
+            for i, m in enumerate(vision.monitors()[1:], 1):
+                self.mon.addItem(f"{i}:  {m['width']}×{m['height']} at ({m['left']}, {m['top']})", i)
+        except Exception:
+            self.mon.addItem("1", 1)
+        idx = self.mon.findData(int(p.get("monitor", 1)))
+        self.mon.setCurrentIndex(max(0, idx))
+        reg = list(p.get("region", [0, 0, 0, 0]))
+        self.rx, self.ry = spin(COORD_MIN, COORD_MAX, reg[0]), spin(COORD_MIN, COORD_MAX, reg[1])
+        self.rw, self.rh = spin(0, 20000, reg[2]), spin(0, 20000, reg[3])
+        for s, pre in ((self.rx, "X "), (self.ry, "Y "), (self.rw, "W "), (self.rh, "H ")):
+            s.setPrefix(pre)
+        draw = QPushButton(shape_icon("region"), " Draw on screen")
+        draw.clicked.connect(self._draw)
+        mode = p.get("region_mode", "desktop")
+        {"desktop": self.r_desk, "monitor": self.r_mon, "region": self.r_reg}.get(mode, self.r_desk).setChecked(True)
+        g.addWidget(self.r_desk, 0, 0, 1, 2)
+        g.addWidget(self.r_mon, 1, 0)
+        g.addWidget(self.mon, 1, 1, 1, 4)
+        g.addWidget(self.r_reg, 2, 0)
+        g.addWidget(self.rx, 2, 1)
+        g.addWidget(self.ry, 2, 2)
+        g.addWidget(self.rw, 2, 3)
+        g.addWidget(self.rh, 2, 4)
+        g.addWidget(draw, 3, 1, 1, 2)
+        g.addWidget(hint("A smaller region = much faster searches."), 3, 3, 1, 2)
+        for r in (self.r_desk, self.r_mon, self.r_reg):
+            r.toggled.connect(self._upd)
+        self._upd()
+
+    def _upd(self):
+        self.mon.setEnabled(self.r_mon.isChecked())
+        for s in (self.rx, self.ry, self.rw, self.rh):
+            s.setEnabled(self.r_reg.isChecked())
+
+    def _draw(self):
+        def got(res):
+            x, y, w, h = res["rect"]
+            self.rx.setValue(x)
+            self.ry.setValue(y)
+            self.rw.setValue(w)
+            self.rh.setValue(h)
+            self.r_reg.setChecked(True)
+        self.editor.pick_point(got, mode="region")
+
+    def apply(self, p: dict):
+        p["region_mode"] = "monitor" if self.r_mon.isChecked() else "region" if self.r_reg.isChecked() else "desktop"
+        p["monitor"] = int(self.mon.currentData() or 1)
+        p["region"] = [self.rx.value(), self.ry.value(), self.rw.value(), self.rh.value()]
+
+
+class ImageEditor(Editor):
+    """IF IMAGE FOUND / IF IMAGE NOT FOUND / Search for image."""
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent, use_form=False)
+        p = self.p
+        self.macro = ctx["macro"]
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        # ---- image ----------------------------------------------------------
+        img_box = QGroupBox("Template image")
+        ig = QHBoxLayout(img_box)
+        self.preview = QLabel()
+        self.preview.setFixedSize(190, 150)
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setStyleSheet("background:#0d1015; border:1px solid #2c333f; border-radius:6px;")
+        ig.addWidget(self.preview)
+        right = QVBoxLayout()
+        cap_row = QHBoxLayout()
+        cap_row.addWidget(QLabel("Capture:"))
+        for shape in ("rect", "ellipse", "diamond", "freeform"):
+            b = QToolButton()
+            b.setIcon(shape_icon(shape))
+            b.setIconSize(QSize(20, 20))
+            b.setText(SHAPE_NAMES[shape])
+            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            b.setToolTip(f"Capture a {SHAPE_NAMES[shape].lower()} template from the screen")
+            b.clicked.connect(lambda _=False, s=shape: self._capture(s))
+            cap_row.addWidget(b)
+        cap_row.addStretch(1)
+        right.addLayout(cap_row)
+        imp_row = QHBoxLayout()
+        imp = QPushButton(tool_icon("folder", 18), " Import PNG…")
+        imp.clicked.connect(self._import)
+        imp_row.addWidget(imp)
+        self.shape = QComboBox()
+        for s in ("rect", "ellipse", "diamond", "freeform"):
+            self.shape.addItem(shape_icon(s), SHAPE_NAMES[s], s)
+        self.shape.setCurrentIndex(max(0, self.shape.findData(p.get("shape", "rect"))))
+        self.shape.setToolTip("Change the mask shape of the current image")
+        self.shape.currentIndexChanged.connect(self._reshape)
+        imp_row.addWidget(QLabel("Mask:"))
+        imp_row.addWidget(self.shape)
+        imp_row.addStretch(1)
+        right.addLayout(imp_row)
+        self.name = QLineEdit(p.get("template", ""))
+        self.name.setReadOnly(True)
+        self.name.setPlaceholderText("(no image yet - capture or import one)")
+        right.addWidget(self.name)
+        right.addWidget(hint("Masked-out pixels (checkerboard) are ignored while matching, so the background "
+                             "behind a diamond / round icon never breaks the match."))
+        right.addStretch(1)
+        ig.addLayout(right, 1)
+        root.addWidget(img_box)
+
+        # ---- matching ---------------------------------------------------------
+        mbox = QGroupBox("Matching")
+        mf = QGridLayout(mbox)
+        self.smin = dspin(0.1, 5.0, p.get("scale_min", 1.0), 0.05, suffix=" x")
+        self.smax = dspin(0.1, 5.0, p.get("scale_max", 1.0), 0.05, suffix=" x")
+        self.sstep = dspin(0.01, 1.0, p.get("scale_step", 0.05), 0.01)
+        mf.addWidget(QLabel("Scale range"), 0, 0)
+        sr = QHBoxLayout()
+        sr.addWidget(self.smin)
+        sr.addWidget(QLabel("to"))
+        sr.addWidget(self.smax)
+        sr.addWidget(QLabel("step"))
+        sr.addWidget(self.sstep)
+        presets = QComboBox()
+        presets.addItems(["presets…", "exact (1.00x)", "±10% (0.90–1.10)", "±25% (0.75–1.25)", "0.50–1.50x",
+                          "0.30–2.00x"])
+        presets.activated.connect(self._scale_preset)
+        sr.addWidget(presets)
+        sr.addStretch(1)
+        mf.addLayout(sr, 0, 1)
+        self.tol = QSlider(Qt.Horizontal)
+        self.tol.setRange(0, 100)
+        self.tol.setValue(int(p.get("tolerance", 20)))
+        self.tol_l = QLabel()
+        self.tol.valueChanged.connect(self._tol_text)
+        self._tol_text(self.tol.value())
+        mf.addWidget(QLabel("Colour tolerance"), 1, 0)
+        tr = QHBoxLayout()
+        tr.addWidget(self.tol, 1)
+        tr.addWidget(self.tol_l)
+        mf.addLayout(tr, 1, 1)
+        opt = QHBoxLayout()
+        self.method = QComboBox()
+        self.method.addItem("Correlation (CCOEFF) - lighting robust", "ccoeff")
+        self.method.addItem("Squared difference (SQDIFF) - exact colours", "sqdiff")
+        self.method.setCurrentIndex(max(0, self.method.findData(p.get("method", "ccoeff"))))
+        self.gray = QCheckBox("Grayscale (faster)")
+        self.gray.setChecked(bool(p.get("grayscale")))
+        self.ccheck = QCheckBox("Strict colour check")
+        self.ccheck.setToolTip("After a shape match, also require the average colour inside the mask to be "
+                               "within tolerance (rejects same-shape / different-colour targets)")
+        self.ccheck.setChecked(bool(p.get("color_check")))
+        opt.addWidget(self.method)
+        opt.addWidget(self.gray)
+        opt.addWidget(self.ccheck)
+        opt.addStretch(1)
+        mf.addWidget(QLabel("Method"), 2, 0)
+        mf.addLayout(opt, 2, 1)
+        root.addWidget(mbox)
+
+        # ---- region -------------------------------------------------------------
+        self.region = RegionBox(self, p)
+        root.addWidget(self.region)
+
+        # ---- condition / action ------------------------------------------------
+        if step.type == T.IF_IMAGE:
+            cbox = QGroupBox("Condition")
+            cl = QHBoxLayout(cbox)
+            self.cond = QComboBox()
+            self.cond.addItems(["IF image FOUND", "IF image NOT found"])
+            self.cond.setCurrentIndex(1 if p.get("negate") else 0)
+            cl.addWidget(self.cond)
+            cl.addWidget(hint("Steps until ELSE / ENDIF run when the condition is true. Afterwards use "
+                              "'Click found image' to click it."), 1)
+            root.addWidget(cbox)
+        else:
+            abox = QGroupBox("When found / not found")
+            al = QGridLayout(abox)
+            self.then = QComboBox()
+            for v, t in [("none", "Do nothing (just remember position)"), ("move", "Move mouse to it"),
+                         ("left", "Left click it"), ("right", "Right click it"), ("middle", "Middle click it"),
+                         ("double", "Double click it")]:
+                self.then.addItem(t, v)
+            self.then.setCurrentIndex(max(0, self.then.findData(p.get("then", "left"))))
+            self.ox = spin(-5000, 5000, p.get("offset_x", 0), " px")
+            self.oy = spin(-5000, 5000, p.get("offset_y", 0), " px")
+            self.rnd = spin(0, 500, p.get("random", 0), " px")
+            self.timeout = spin(0, 3_600_000, p.get("timeout", 0), " ms", 500)
+            self.timeout.setSpecialValueText("search once")
+            self.onfail = QComboBox()
+            self.onfail.addItem("Continue with next step", "continue")
+            self.onfail.addItem("Stop the macro", "stop")
+            self.onfail.addItem("Goto label…", "goto")
+            self.onfail.setCurrentIndex(max(0, self.onfail.findData(p.get("on_fail", "continue"))))
+            self.fail_label = QComboBox()
+            self.fail_label.setEditable(True)
+            self.fail_label.addItems(sorted(ctx.get("labels", [])))
+            self.fail_label.setCurrentText(p.get("fail_label", ""))
+            self.onfail.currentIndexChanged.connect(
+                lambda: self.fail_label.setEnabled(self.onfail.currentData() == "goto"))
+            self.fail_label.setEnabled(self.onfail.currentData() == "goto")
+            al.addWidget(QLabel("If found"), 0, 0)
+            al.addWidget(self.then, 0, 1, 1, 3)
+            al.addWidget(QLabel("Offset"), 1, 0)
+            al.addWidget(self.ox, 1, 1)
+            al.addWidget(self.oy, 1, 2)
+            al.addWidget(QLabel("Random ±"), 2, 0)
+            al.addWidget(self.rnd, 2, 1)
+            al.addWidget(QLabel("Wait up to"), 3, 0)
+            al.addWidget(self.timeout, 3, 1)
+            al.addWidget(hint("keeps scanning until it appears"), 3, 2, 1, 2)
+            al.addWidget(QLabel("If not found"), 4, 0)
+            al.addWidget(self.onfail, 4, 1)
+            al.addWidget(self.fail_label, 4, 2, 1, 2)
+            root.addWidget(abox)
+
+        # ---- test ---------------------------------------------------------------
+        trow = QHBoxLayout()
+        tb = QPushButton(tool_icon("test", 18), "  Test Match")
+        tb.setObjectName("Primary")
+        tb.setToolTip("Scan the screen now and highlight the best match")
+        tb.clicked.connect(self._test)
+        self.result = QLabel("")
+        self.result.setWordWrap(True)
+        trow.addWidget(tb)
+        trow.addWidget(self.result, 1)
+        root.addLayout(trow)
+        self._refresh_preview()
+
+    # ---- helpers ---------------------------------------------------------------
+    def _tol_text(self, v):
+        self.tol_l.setText(f"{v}%  (min. confidence {vision.tolerance_to_threshold(v) * 100:.0f}%)")
+
+    def _scale_preset(self, i):
+        vals = {1: (1, 1), 2: (0.9, 1.1), 3: (0.75, 1.25), 4: (0.5, 1.5), 5: (0.3, 2.0)}
+        if i in vals:
+            self.smin.setValue(vals[i][0])
+            self.smax.setValue(vals[i][1])
+
+    def _refresh_preview(self):
+        name = self.p.get("template", "")
+        self.name.setText(name)
+        if not name or not os.path.exists(self.macro.asset_path(name)):
+            self.preview.setText("no image")
+            return
+        try:
+            vision.template_cache._cache.pop(self.macro.asset_path(name), None)
+            bgr, mask = vision.template_cache.load(self.macro.assets_dir, name)
+            pm = template_preview(bgr, mask)
+            if pm.width() > 180 or pm.height() > 140:
+                pm = pm.scaled(180, 140, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            elif pm.width() < 60 and pm.height() < 60:
+                f = max(1, int(min(180 / pm.width(), 140 / pm.height(), 4)))
+                pm = pm.scaled(pm.width() * f, pm.height() * f, Qt.KeepAspectRatio, Qt.FastTransformation)
+            self.preview.setPixmap(pm)
+            self.preview.setToolTip(f"{bgr.shape[1]} × {bgr.shape[0]} px")
+        except Exception as e:
+            self.preview.setText(str(e))
+
+    def _base_name(self):
+        cur = self.p.get("template", "")
+        if cur:
+            return os.path.splitext(cur)[0]
+        return "image"
+
+    def _capture(self, shape):
+        sess = SnipSession(shape, self)
+
+        def done(res):
+            if not res or "image" not in res:
+                return
+            name = self.macro.unique_asset_name("capture")
+            vision.save_template(self.macro.assets_dir, name, res["image"], res["mask"])
+            self.p["template"] = name
+            self.p["shape"] = res.get("shape", shape)
+            self.shape.blockSignals(True)
+            self.shape.setCurrentIndex(max(0, self.shape.findData(self.p["shape"])))
+            self.shape.blockSignals(False)
+            self._refresh_preview()
+            self.result.setText(f"Captured {res['image'].shape[1]}×{res['image'].shape[0]} px "
+                                f"at ({res['rect'][0]}, {res['rect'][1]})")
+        sess.finished.connect(done)
+        sess.start()
+        self._sess = sess
+
+    def _import(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import template image", "",
+                                              "Images (*.png *.bmp *.jpg *.jpeg)")
+        if not path:
+            return
+        try:
+            bgr, mask = vision.import_png(path)
+            base = os.path.splitext(os.path.basename(path))[0]
+            name = self.macro.unique_asset_name(base)
+            shape = "freeform" if mask is not None else "rect"
+            vision.save_template(self.macro.assets_dir, name, bgr, mask)
+            self.p["template"] = name
+            self.p["shape"] = shape
+            self.shape.blockSignals(True)
+            self.shape.setCurrentIndex(self.shape.findData(shape))
+            self.shape.blockSignals(False)
+            self._refresh_preview()
+            self.result.setText(f"Imported {bgr.shape[1]}×{bgr.shape[0]} px"
+                                + (" (alpha channel used as mask)" if mask is not None else ""))
+        except Exception as e:
+            QMessageBox.warning(self, "Import failed", str(e))
+
+    def _reshape(self):
+        """Regenerate the mask for the current template when the shape is changed."""
+        name = self.p.get("template", "")
+        shape = self.shape.currentData()
+        if not name:
+            self.p["shape"] = shape
+            return
+        if shape == "freeform":
+            mpath = self.macro.asset_path(mask_name_for(name))
+            if not os.path.exists(mpath):
+                QMessageBox.information(self, "Freeform mask",
+                                        "Freeform masks are drawn while capturing - use Capture → Freeform.")
+                self.shape.blockSignals(True)
+                self.shape.setCurrentIndex(self.shape.findData(self.p.get("shape", "rect")))
+                self.shape.blockSignals(False)
+                return
+        else:
+            bgr, _ = vision.import_png(self.macro.asset_path(name))
+            mask = vision.make_mask(shape, bgr.shape[1], bgr.shape[0])
+            vision.save_template(self.macro.assets_dir, name, bgr, mask)
+        self.p["shape"] = shape
+        self._refresh_preview()
+
+    def _test(self):
+        p = self.params()
+        if not p.get("template"):
+            self.result.setText("Capture or import an image first.")
+            return
+        try:
+            with hidden_windows():
+                res = vision.find_image(self.macro.assets_dir, p,
+                                        fast=bool(self.ctx["settings"].get("fast_search", True)))
+            flash_match(res, duration_ms=2000)
+            ok = res.found
+            self.result.setText(res.summary())
+            self.result.setStyleSheet(f"color: {'#3ddc84' if ok else '#ffb347'}; font-weight:600")
+            main = self.ctx.get("main")
+            if main is not None:
+                main.log_message("match", f"Test match {p.get('template')}: {res.summary()}")
+        except Exception as e:
+            self.result.setText(f"Error: {e}")
+            self.result.setStyleSheet("color:#ff5c5c")
+
+    def validate(self):
+        if not self.p.get("template"):
+            return "Capture or import a template image first."
+        if self.smax.value() < self.smin.value():
+            return "Scale maximum must be ≥ minimum."
+        if self.region.r_reg.isChecked() and (self.region.rw.value() <= 0 or self.region.rh.value() <= 0):
+            return "Draw the custom search region (it has zero size)."
+        if self.step.type == T.FIND_IMAGE and self.onfail.currentData() == "goto" \
+                and not self.fail_label.currentText().strip():
+            return "Choose the label to jump to when the image is not found."
+
+    def params(self):
+        p = self.p
+        p.update(shape=self.shape.currentData(), scale_min=round(self.smin.value(), 2),
+                 scale_max=round(self.smax.value(), 2), scale_step=round(self.sstep.value(), 2),
+                 tolerance=self.tol.value(), method=self.method.currentData(), grayscale=self.gray.isChecked(),
+                 color_check=self.ccheck.isChecked())
+        self.region.apply(p)
+        if self.step.type == T.IF_IMAGE:
+            p["negate"] = self.cond.currentIndex() == 1
+        else:
+            p.update(then=self.then.currentData(), offset_x=self.ox.value(), offset_y=self.oy.value(),
+                     random=self.rnd.value(), timeout=self.timeout.value(), on_fail=self.onfail.currentData(),
+                     fail_label=self.fail_label.currentText().strip())
+        return p
+
+
+class IfTextEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.cond = QComboBox()
+        self.cond.addItems(["text FOUND", "text NOT found"])
+        self.cond.setCurrentIndex(1 if self.p.get("negate") else 0)
+        self.text = QLineEdit(self.p.get("text", ""))
+        self.case = QCheckBox("Case sensitive")
+        self.case.setChecked(bool(self.p.get("case")))
+        self.region = RegionBox(self, self.p, "Read text in")
+        self.result = QLabel("")
+        self.result.setWordWrap(True)
+        test = QPushButton(tool_icon("test", 18), " Test OCR")
+        test.clicked.connect(self._test)
+        self.form.addRow("If", self.cond)
+        self.form.addRow("Text", self.text)
+        self.form.addRow("", self.case)
+        self.form.addRow(self.region)
+        tr = QHBoxLayout()
+        tr.addWidget(test)
+        tr.addWidget(self.result, 1)
+        self.form.addRow(tr)
+        self.form.addRow(hint("Needs Tesseract (+ pytesseract) or easyocr. The text read is stored in $ocr_text."))
+
+    def _test(self):
+        p = self.params()
+        try:
+            with hidden_windows():
+                text = vision.ocr_region(vision.resolve_region(p), self.ctx["settings"].get("ocr_engine", "auto"),
+                                         self.ctx["settings"].get("tesseract_cmd", ""))
+            self.result.setText("Read: " + " ".join(text.split())[:300])
+        except Exception as e:
+            self.result.setText(str(e))
+
+    def validate(self):
+        if not self.text.text().strip():
+            return "Enter the text to look for."
+
+    def params(self):
+        self.p.update(text=self.text.text(), negate=self.cond.currentIndex() == 1, case=self.case.isChecked())
+        self.region.apply(self.p)
+        return self.p
+
+
+class RepeatEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        c = int(self.p.get("count", 10))
+        self.count = spin(0, 100_000_000, max(c, 1))
+        self.inf = QCheckBox("Repeat forever (until STOP / BREAK / F12)")
+        self.inf.setChecked(c < 0)
+        self.inf.toggled.connect(lambda on: self.count.setEnabled(not on))
+        self.count.setEnabled(c >= 0)
+        self.form.addRow("Repeat", self.count)
+        self.form.addRow("", self.inf)
+        self.form.addRow("", hint("Everything between REPEAT and END REPEAT runs this many times. "
+                                  "$loop holds the current iteration (1, 2, 3…)."))
+
+    def params(self):
+        self.p["count"] = -1 if self.inf.isChecked() else self.count.value()
+        return self.p
+
+
+class LogEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.msg = QLineEdit(self.p.get("message", ""))
+        self.msg.setPlaceholderText("count is {$count}")
+        self.form.addRow("Message", self.msg)
+
+    def params(self):
+        self.p["message"] = self.msg.text()
+        return self.p
+
+
+class CommentEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.text = QLineEdit(self.p.get("text", ""))
+        self.form.addRow("Comment", self.text)
+
+    def params(self):
+        self.p["text"] = self.text.text()
+        return self.p
+
+
+class EmptyEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.form.addRow(hint("This step has no settings."))
+
+
+EDITORS = {
+    T.MOUSE: MouseEditor, T.CLICK_MATCH: ClickMatchEditor, T.KEY: KeyEditor, T.TYPE: TypeEditor,
+    T.WAIT: WaitEditor, T.RANDOM_WAIT: RandomWaitEditor, T.LABEL: LabelEditor, T.GOTO: LabelEditor,
+    T.SET_VAR: SetVarEditor, T.IF_VAR: IfVarEditor, T.IF_PIXEL: IfPixelEditor, T.IF_IMAGE: ImageEditor,
+    T.FIND_IMAGE: ImageEditor, T.IF_TEXT: IfTextEditor, T.REPEAT: RepeatEditor, T.LOG: LogEditor,
+    T.COMMENT: CommentEditor,
+}
+
+
+class StepDialog(QDialog):
+    def __init__(self, step: Step, ctx: dict, parent=None, title_prefix="Edit"):
+        super().__init__(parent)
+        self.step = step
+        info = STEP_INFO.get(step.type, {})
+        self.setWindowTitle(f"{title_prefix} step – {info.get('name', step.type)}")
+        self.setWindowIcon(step_icon(step.type))
+        v = QVBoxLayout(self)
+        head = QHBoxLayout()
+        ic = QLabel()
+        ic.setPixmap(step_icon(step.type).pixmap(30, 30))
+        head.addWidget(ic)
+        t = QLabel(info.get("name", step.type))
+        t.setStyleSheet("font-size: 14pt; font-weight: 600;")
+        head.addWidget(t)
+        head.addStretch(1)
+        v.addLayout(head)
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        line.setStyleSheet("color:#2c333f")
+        v.addWidget(line)
+        self.editor = EDITORS.get(step.type, EmptyEditor)(step, ctx, self)
+        v.addWidget(self.editor, 1)
+        extra = QFormLayout()
+        self.comment = QLineEdit(step.comment)
+        self.comment.setPlaceholderText("optional note shown in the Comment column")
+        self.enabled = QCheckBox("Step enabled")
+        self.enabled.setChecked(step.enabled)
+        if step.type != T.COMMENT:
+            extra.addRow("Comment", self.comment)
+        extra.addRow("", self.enabled)
+        v.addLayout(extra)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setObjectName("Primary")
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self.setMinimumWidth(720 if step.type in (T.IF_IMAGE, T.FIND_IMAGE) else 520)
+
+    def _ok(self):
+        err = self.editor.validate()
+        if err:
+            QMessageBox.warning(self, "Check step", err)
+            return
+        self.accept()
+
+    def result_step(self) -> Step:
+        s = Step(self.step.type, self.editor.params(), self.enabled.isChecked(),
+                 self.comment.text().strip() if self.step.type != T.COMMENT else "")
+        return s
+
+
+# --------------------------------------------------------------------------- #
+#  Settings dialog
+# --------------------------------------------------------------------------- #
+class SettingsDialog(QDialog):
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self.settings = settings
+        self.setWindowTitle("Settings")
+        self.setMinimumWidth(560)
+        d = settings.data
+        v = QVBoxLayout(self)
+        tabs = QTabWidget()
+        v.addWidget(tabs)
+
+        # hotkeys
+        hk = QWidget()
+        hf = QFormLayout(hk)
+        self.hk_edits = {}
+        for action, label in HOTKEY_LABELS.items():
+            e = KeyCaptureEdit(d["hotkeys"].get(action, ""))
+            self.hk_edits[action] = e
+            hf.addRow(label, key_capture_row(e))
+        hf.addRow(hint("Global hotkeys work while other programs/games are focused. Combos such as "
+                       "ctrl+shift+f12 are allowed. Leave empty to disable."))
+        tabs.addTab(hk, "Hotkeys")
+
+        # playback
+        pb = QWidget()
+        pf = QFormLayout(pb)
+        self.backend = QComboBox()
+        self.backend.addItem("DirectInput scan codes (pydirectinput) – best for games", "directinput")
+        self.backend.addItem("Virtual keys (pynput) – normal apps", "pynput")
+        self.backend.setCurrentIndex(max(0, self.backend.findData(d.get("key_backend", "directinput"))))
+        self.click_delay = spin(0, 1000, d.get("click_delay_ms", 15), " ms")
+        self.scan_iv = spin(10, 5000, d.get("search_interval_ms", 100), " ms")
+        self.fast = QCheckBox("Fast coarse-to-fine image search")
+        self.fast.setChecked(bool(d.get("fast_search", True)))
+        self.highlight = QCheckBox("Flash a box around images found during playback")
+        self.highlight.setChecked(bool(d.get("highlight_matches", True)))
+        self.min_play = QCheckBox("Minimize window while playing")
+        self.min_play.setChecked(bool(d.get("minimize_on_play", False)))
+        pf.addRow("Keyboard / mouse backend", self.backend)
+        pf.addRow("Delay between move and click", self.click_delay)
+        pf.addRow("Re-scan interval (Search with wait)", self.scan_iv)
+        pf.addRow("", self.fast)
+        pf.addRow("", self.highlight)
+        pf.addRow("", self.min_play)
+        tabs.addTab(pb, "Playback")
+
+        # recording
+        rc = QWidget()
+        rf = QFormLayout(rc)
+        self.rec_moves = QCheckBox("Record mouse movements")
+        self.rec_moves.setChecked(bool(d.get("record_mouse_moves")))
+        self.move_ms = spin(10, 2000, d.get("move_sample_ms", 60), " ms")
+        self.rec_waits = QCheckBox("Insert Wait steps for pauses")
+        self.rec_waits.setChecked(bool(d.get("record_waits", True)))
+        self.min_wait = spin(0, 10000, d.get("min_wait_ms", 30), " ms")
+        self.min_rec = QCheckBox("Minimize window while recording")
+        self.min_rec.setChecked(bool(d.get("minimize_on_record", True)))
+        rf.addRow("", self.rec_moves)
+        rf.addRow("Movement sample interval", self.move_ms)
+        rf.addRow("", self.rec_waits)
+        rf.addRow("Ignore pauses shorter than", self.min_wait)
+        rf.addRow("", self.min_rec)
+        tabs.addTab(rc, "Recording")
+
+        # OCR
+        oc = QWidget()
+        of = QFormLayout(oc)
+        self.ocr = QComboBox()
+        for k, t in [("auto", "Auto (Tesseract, then easyocr)"), ("tesseract", "Tesseract"), ("easyocr", "easyocr")]:
+            self.ocr.addItem(t, k)
+        self.ocr.setCurrentIndex(max(0, self.ocr.findData(d.get("ocr_engine", "auto"))))
+        self.tess = QLineEdit(d.get("tesseract_cmd", ""))
+        self.tess.setPlaceholderText(r"C:\Program Files\Tesseract-OCR\tesseract.exe (auto-detected)")
+        br = QPushButton("Browse…")
+        br.clicked.connect(self._browse)
+        tr = QHBoxLayout()
+        tr.addWidget(self.tess, 1)
+        tr.addWidget(br)
+        of.addRow("OCR engine", self.ocr)
+        of.addRow("tesseract.exe", tr)
+        tabs.addTab(oc, "OCR")
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.RestoreDefaults)
+        bb.accepted.connect(self._save)
+        bb.rejected.connect(self.reject)
+        bb.button(QDialogButtonBox.RestoreDefaults).clicked.connect(self._defaults)
+        v.addWidget(bb)
+
+    def _browse(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Locate tesseract", "", "Programs (*.exe);;All files (*)")
+        if p:
+            self.tess.setText(p)
+
+    def _defaults(self):
+        from settings import DEFAULTS
+        for a, e in self.hk_edits.items():
+            e.setText(DEFAULTS["hotkeys"][a])
+
+    def _save(self):
+        from hotkeys import parse_combo
+        seen = {}
+        for a, e in self.hk_edits.items():
+            t = e.text().strip().lower()
+            if t and not parse_combo(t):
+                QMessageBox.warning(self, "Hotkeys", f"'{t}' is not a valid hotkey.")
+                return
+            if t and t in seen:
+                QMessageBox.warning(self, "Hotkeys", f"'{t}' is used for both {seen[t]} and {HOTKEY_LABELS[a]}.")
+                return
+            seen[t] = HOTKEY_LABELS[a]
+        d = self.settings.data
+        d["hotkeys"] = {a: e.text().strip().lower() for a, e in self.hk_edits.items()}
+        d.update(key_backend=self.backend.currentData(), click_delay_ms=self.click_delay.value(),
+                 search_interval_ms=self.scan_iv.value(), fast_search=self.fast.isChecked(),
+                 highlight_matches=self.highlight.isChecked(), minimize_on_play=self.min_play.isChecked(),
+                 record_mouse_moves=self.rec_moves.isChecked(), move_sample_ms=self.move_ms.value(),
+                 record_waits=self.rec_waits.isChecked(), min_wait_ms=self.min_wait.value(),
+                 minimize_on_record=self.min_rec.isChecked(), ocr_engine=self.ocr.currentData(),
+                 tesseract_cmd=self.tess.text().strip())
+        self.settings.save()
+        self.accept()

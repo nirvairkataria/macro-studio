@@ -1,0 +1,699 @@
+"""
+dsl.py - the "Simple Code View" language.
+
+One step per line.  Indentation is cosmetic (generated automatically).
+
+    LABEL : roam_loop
+    IF IMAGE FOUND "enemy3.png" [Mask: Diamond, Scale: 0.50-1.50, Tol: 20%, Region: (100,200,400,400)]
+        CLICK MATCH LEFT [Random: 4]
+        SET $feinted = 1
+        GOTO : combat_loop
+    ELSE
+        CLICK LEFT (840, 520)
+        WAIT 1500
+    ENDIF
+
+    // KEY PRESS "w"           <- "//" prefix = disabled step
+    # a comment line           <- comment step
+    WAIT 500 ; trailing note   <- text after ';' is the step's comment column
+"""
+from __future__ import annotations
+
+import re
+
+from models import (COMPARE_OPS, SHAPE_NAMES, Step, T, analyze, default_params)
+
+
+class DslError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- #
+#  Formatting helpers
+# --------------------------------------------------------------------------- #
+def q(s) -> str:
+    s = "" if s is None else str(s)
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def fnum(v) -> str:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if f.is_integer():
+        return str(int(f))
+    return f"{f:.2f}".rstrip("0").rstrip(".")
+
+
+def fpt(x, y) -> str:
+    return f"({int(x)}, {int(y)})"
+
+
+def has_point(p: dict) -> bool:
+    return p.get("x") is not None and p.get("y") is not None
+
+
+def region_text(p: dict) -> str:
+    mode = p.get("region_mode", "desktop")
+    if mode == "monitor":
+        return f"Monitor {int(p.get('monitor', 1))}"
+    if mode == "region":
+        r = p.get("region", [0, 0, 0, 0])
+        return "(" + ",".join(str(int(v)) for v in r) + ")"
+    return "Desktop"
+
+
+def image_opts(p: dict) -> list[str]:
+    o = [f"Mask: {SHAPE_NAMES.get(p.get('shape', 'rect'), 'Rectangle')}"]
+    smin, smax = float(p.get("scale_min", 1)), float(p.get("scale_max", 1))
+    o.append(f"Scale: {smin:.2f}-{smax:.2f}" if smin != smax else f"Scale: {smin:.2f}")
+    if smin != smax and abs(float(p.get("scale_step", 0.05)) - 0.05) > 1e-9:
+        o.append(f"Step: {float(p['scale_step']):.2f}")
+    o.append(f"Tol: {fnum(p.get('tolerance', 20))}%")
+    o.append(f"Region: {region_text(p)}")
+    if p.get("method", "ccoeff") != "ccoeff":
+        o.append(f"Method: {p['method'].upper()}")
+    if p.get("grayscale"):
+        o.append("Gray: yes")
+    if p.get("color_check"):
+        o.append("ColorCheck: yes")
+    return o
+
+
+def then_text(v: str) -> str:
+    return {"none": "None", "move": "Move", "left": "Click Left", "right": "Click Right",
+            "middle": "Click Middle", "double": "Double Click"}.get(v, "None")
+
+
+def step_to_line(s: Step) -> str:
+    p = s.params
+    t = s.type
+    if t == T.MOUSE:
+        a = p.get("action", "click")
+        btn = str(p.get("button", "left")).upper()
+        pt = (" " + fpt(p["x"], p["y"])) if has_point(p) else ""
+        if a == "move":
+            line = "MOVE" + (pt or " (0, 0)")
+            if int(p.get("duration", 0) or 0):
+                line += f" [Duration: {int(p['duration'])}]"
+            return line
+        if a == "scroll":
+            return f"SCROLL {int(p.get('amount', 3))}{pt}"
+        kw = {"click": "CLICK", "double": "DOUBLECLICK", "down": "MOUSEDOWN", "up": "MOUSEUP"}[a]
+        return f"{kw} {btn}{pt}"
+    if t == T.CLICK_MATCH:
+        o = []
+        a = p.get("action", "click")
+        if a != "click":
+            o.append(f"Type: {a.capitalize()}")
+        if p.get("offset_x") or p.get("offset_y"):
+            o.append(f"Offset: ({int(p.get('offset_x', 0))}, {int(p.get('offset_y', 0))})")
+        if p.get("random"):
+            o.append(f"Random: {int(p['random'])}")
+        return f"CLICK MATCH {str(p.get('button', 'left')).upper()}" + (f" [{', '.join(o)}]" if o else "")
+    if t == T.KEY:
+        line = f"KEY {p.get('action', 'press').upper()} {q(p.get('key', ''))}"
+        if p.get("action", "press") == "press" and int(p.get("hold", 0) or 0):
+            line += f" [Hold: {int(p['hold'])}]"
+        return line
+    if t == T.TYPE:
+        line = f"TYPE {q(p.get('text', ''))}"
+        if int(p.get("interval", 0) or 0):
+            line += f" [Interval: {int(p['interval'])}]"
+        return line
+    if t == T.WAIT:
+        return f"WAIT {int(p.get('ms', 0))}"
+    if t == T.RANDOM_WAIT:
+        return f"WAIT RANDOM {int(p.get('min', 0))} {int(p.get('max', 0))}"
+    if t == T.LABEL:
+        return f"LABEL : {p.get('name', '')}"
+    if t == T.GOTO:
+        return f"GOTO : {p.get('name', '')}"
+    if t == T.SET_VAR:
+        return f"SET ${p.get('name', '')} = {p.get('expr', '')}"
+    if t == T.IF_VAR:
+        return f"IF ${p.get('name', '')} {p.get('op', '==')} {p.get('value', '')}"
+    if t == T.IF_PIXEL:
+        neg = "NOT MATCHES" if p.get("negate") else "MATCHES"
+        return (f"IF PIXEL AT {fpt(p.get('x', 0), p.get('y', 0))} {neg} {str(p.get('color', '#FFFFFF')).upper()}"
+                f" [Tol: {fnum(p.get('tolerance', 10))}%]")
+    if t == T.IF_IMAGE:
+        neg = "NOT FOUND" if p.get("negate") else "FOUND"
+        return f"IF IMAGE {neg} {q(p.get('template', ''))} [{', '.join(image_opts(p))}]"
+    if t == T.IF_TEXT:
+        neg = "NOT FOUND" if p.get("negate") else "FOUND"
+        o = [f"Region: {region_text(p)}"]
+        if p.get("case"):
+            o.append("Case: yes")
+        return f"IF TEXT {neg} {q(p.get('text', ''))} [{', '.join(o)}]"
+    if t == T.FIND_IMAGE:
+        o = image_opts(p)
+        o.append(f"Then: {then_text(p.get('then', 'none'))}")
+        if p.get("offset_x") or p.get("offset_y"):
+            o.append(f"Offset: ({int(p.get('offset_x', 0))}, {int(p.get('offset_y', 0))})")
+        if p.get("random"):
+            o.append(f"Random: {int(p['random'])}")
+        if int(p.get("timeout", 0) or 0):
+            o.append(f"Timeout: {int(p['timeout'])}")
+        of = p.get("on_fail", "continue")
+        if of == "goto":
+            o.append(f"OnFail: Goto {p.get('fail_label', '')}")
+        elif of == "stop":
+            o.append("OnFail: Stop")
+        return f"FIND IMAGE {q(p.get('template', ''))} [{', '.join(o)}]"
+    if t == T.ELSE:
+        return "ELSE"
+    if t == T.ENDIF:
+        return "ENDIF"
+    if t == T.REPEAT:
+        c = int(p.get("count", 1))
+        return "REPEAT INFINITE" if c < 0 else f"REPEAT {c}"
+    if t == T.END_REPEAT:
+        return "END REPEAT"
+    if t == T.BREAK:
+        return "BREAK"
+    if t == T.LOG:
+        return f"LOG {q(p.get('message', ''))}"
+    if t == T.STOP:
+        return "STOP"
+    if t == T.COMMENT:
+        return f"# {p.get('text', '')}"
+    return f"# unknown step {t}"
+
+
+def to_script(steps: list[Step]) -> str:
+    st = analyze(steps)
+    out = []
+    for i, s in enumerate(steps):
+        line = step_to_line(s)
+        if s.comment and s.type != T.COMMENT:
+            line += f" ; {s.comment}"
+        if not s.enabled:
+            line = "// " + line
+        out.append("    " * st.depth[i] + line)
+    return "\n".join(out) + ("\n" if out else "")
+
+
+# --------------------------------------------------------------------------- #
+#  Human-readable description for the List View
+# --------------------------------------------------------------------------- #
+def describe(s: Step) -> tuple[str, str]:
+    p = s.params
+    t = s.type
+    if t == T.MOUSE:
+        a = p.get("action", "click")
+        btn = str(p.get("button", "left")).capitalize()
+        where = fpt(p["x"], p["y"]) if has_point(p) else "at current position"
+        if a == "move":
+            dur = f"  over {int(p.get('duration', 0))} ms" if int(p.get("duration", 0) or 0) else ""
+            return "Mouse move", where + dur
+        if a == "scroll":
+            amt = int(p.get("amount", 3))
+            return "Mouse wheel", f"{'up' if amt > 0 else 'down'} {abs(amt)}  {where}"
+        title = {"click": f"{btn} click", "double": f"{btn} double click",
+                 "down": f"{btn} button down", "up": f"{btn} button up"}[a]
+        return title, where
+    if t == T.CLICK_MATCH:
+        a = p.get("action", "click")
+        extra = []
+        if p.get("offset_x") or p.get("offset_y"):
+            extra.append(f"offset ({int(p.get('offset_x', 0))}, {int(p.get('offset_y', 0))})")
+        if p.get("random"):
+            extra.append(f"random ±{int(p['random'])} px")
+        verb = {"click": "click", "double": "double click", "move": "move to"}.get(a, a)
+        return "Click found image", f"{str(p.get('button', 'left')).capitalize()} {verb} centre of last match" + (
+            ", " + ", ".join(extra) if extra else "")
+    if t == T.KEY:
+        a = p.get("action", "press")
+        hold = f"  (hold {int(p.get('hold', 0))} ms)" if a == "press" and int(p.get("hold", 0) or 0) else ""
+        return {"press": "Key press", "down": "Key down", "up": "Key up"}[a], f"{p.get('key', '')}{hold}"
+    if t == T.TYPE:
+        return "Type text", q(p.get("text", ""))
+    if t == T.WAIT:
+        return "Wait", f"{int(p.get('ms', 0))} ms"
+    if t == T.RANDOM_WAIT:
+        return "Random wait", f"{int(p.get('min', 0))} – {int(p.get('max', 0))} ms"
+    if t == T.LABEL:
+        return "Label", str(p.get("name", ""))
+    if t == T.GOTO:
+        return "Goto", "→ " + str(p.get("name", ""))
+    if t == T.SET_VAR:
+        return "Set variable", f"${p.get('name', '')} = {p.get('expr', '')}"
+    if t == T.IF_VAR:
+        return "If variable", f"${p.get('name', '')} {p.get('op', '==')} {p.get('value', '')}"
+    if t == T.IF_PIXEL:
+        return ("If pixel NOT" if p.get("negate") else "If pixel"), \
+            f"{fpt(p.get('x', 0), p.get('y', 0))} = {str(p.get('color', '')).upper()}  ±{fnum(p.get('tolerance', 10))}%"
+    if t in (T.IF_IMAGE, T.FIND_IMAGE):
+        smin, smax = float(p.get("scale_min", 1)), float(p.get("scale_max", 1))
+        sc = f"{smin:.2f}x" if smin == smax else f"{smin:.2f}–{smax:.2f}x"
+        detail = (f"{p.get('template', '(no image)')}   {SHAPE_NAMES.get(p.get('shape', 'rect'))} · {sc} · "
+                  f"tol {fnum(p.get('tolerance', 20))}% · {region_text(p)}")
+        if t == T.IF_IMAGE:
+            return ("If image NOT found" if p.get("negate") else "If image found"), detail
+        extra = []
+        if p.get("then", "none") != "none":
+            extra.append(then_text(p["then"]).lower())
+        if int(p.get("timeout", 0) or 0):
+            extra.append(f"wait ≤ {int(p['timeout'])} ms")
+        if p.get("on_fail") == "goto":
+            extra.append(f"else goto {p.get('fail_label', '')}")
+        elif p.get("on_fail") == "stop":
+            extra.append("else stop")
+        return "Search for image", detail + ("  ⇒ " + ", ".join(extra) if extra else "")
+    if t == T.IF_TEXT:
+        return ("If text NOT found" if p.get("negate") else "If text found"), \
+            f"{q(p.get('text', ''))} in {region_text(p)}"
+    if t == T.REPEAT:
+        c = int(p.get("count", 1))
+        return "Repeat", "forever" if c < 0 else f"{c} times"
+    if t == T.LOG:
+        return "Log", q(p.get("message", ""))
+    if t == T.COMMENT:
+        return "Comment", str(p.get("text", ""))
+    return s.info["name"], ""
+
+
+# --------------------------------------------------------------------------- #
+#  Parsing
+# --------------------------------------------------------------------------- #
+_PT = re.compile(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)")
+_STR = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def _unq(s: str) -> str:
+    return re.sub(r"\\(.)", r"\1", s)
+
+
+def _scan(text: str):
+    """yield (index, char, depth, in_quote) skipping escaped chars inside quotes."""
+    depth = 0
+    inq = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if inq:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                inq = False
+            yield i, ch, depth, True
+        else:
+            if ch == '"':
+                inq = True
+                yield i, ch, depth, True
+            else:
+                if ch in "([":
+                    depth += 1
+                elif ch in ")]":
+                    depth -= 1
+                yield i, ch, depth, False
+        i += 1
+
+
+def split_comment(line: str) -> tuple[str, str]:
+    for i, ch, depth, inq in _scan(line):
+        if ch == ";" and not inq and depth == 0:
+            return line[:i].rstrip(), line[i + 1:].strip()
+    return line, ""
+
+
+def split_opts(body: str) -> tuple[str, dict]:
+    for i, ch, depth, inq in _scan(body):
+        if ch == "[" and not inq and depth == 1:
+            raw = body[i:].strip()
+            if not raw.endswith("]"):
+                raise DslError("Options block '[...]' is not closed")
+            return body[:i].rstrip(), _parse_opts(raw[1:-1])
+    return body, {}
+
+
+def _parse_opts(raw: str) -> dict:
+    parts = []
+    last = 0
+    for i, ch, depth, inq in _scan(raw):
+        if ch == "," and depth == 0 and not inq:
+            parts.append(raw[last:i])
+            last = i + 1
+    parts.append(raw[last:])
+    opts = {}
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise DslError(f"Option '{part}' must look like 'Key: value'")
+        k, v = part.split(":", 1)
+        opts[k.strip().lower().replace(" ", "")] = v.strip()
+    return opts
+
+
+def _int(v, what="number") -> int:
+    try:
+        return int(round(float(str(v).strip().rstrip("%").replace("ms", ""))))
+    except ValueError:
+        raise DslError(f"Expected a {what}, got '{v}'")
+
+
+def _float(v, what="number") -> float:
+    try:
+        return float(str(v).strip().rstrip("x").rstrip("%"))
+    except ValueError:
+        raise DslError(f"Expected a {what}, got '{v}'")
+
+
+def _bool(v) -> bool:
+    return str(v).strip().lower() in ("1", "yes", "true", "on", "y")
+
+
+def _point(text: str, required=True):
+    m = _PT.search(text)
+    if not m:
+        if required:
+            raise DslError("Expected coordinates like (840, 520)")
+        return None, None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _string(text: str, what="quoted text") -> str:
+    m = _STR.search(text)
+    if not m:
+        raise DslError(f"Expected {what} in double quotes")
+    return _unq(m.group(1))
+
+
+def _region(v: str, p: dict):
+    v = v.strip()
+    lv = v.lower()
+    if lv in ("desktop", "full", "all", "screen", "virtual desktop"):
+        p["region_mode"] = "desktop"
+    elif lv.startswith("monitor"):
+        p["region_mode"] = "monitor"
+        p["monitor"] = _int(lv.replace("monitor", "") or 1, "monitor number")
+    else:
+        nums = re.findall(r"-?\d+", v)
+        if len(nums) != 4:
+            raise DslError("Region must be Desktop, Monitor N or (x, y, w, h)")
+        p["region_mode"] = "region"
+        p["region"] = [int(n) for n in nums]
+
+
+_SHAPE_ALIASES = {"rect": "rect", "rectangle": "rect", "box": "rect", "square": "rect",
+                  "circle": "ellipse", "ellipse": "ellipse", "oval": "ellipse",
+                  "diamond": "diamond", "rhombus": "diamond",
+                  "freeform": "freeform", "lasso": "freeform", "polygon": "freeform", "free": "freeform"}
+
+
+def _apply_image_opts(opts: dict, p: dict, extra_ok=()):
+    for k, v in opts.items():
+        if k == "mask":
+            sh = _SHAPE_ALIASES.get(v.lower())
+            if not sh:
+                raise DslError(f"Unknown mask '{v}' (Rectangle, Circle, Diamond, Freeform)")
+            p["shape"] = sh
+        elif k == "scale":
+            m = re.match(r"^\s*([\d.]+)\s*x?\s*(?:-|to|–)\s*([\d.]+)\s*x?\s*$", v)
+            if m:
+                a, b = float(m.group(1)), float(m.group(2))
+            else:
+                a = b = _float(v, "scale")
+            if a <= 0 or b <= 0:
+                raise DslError("Scale must be > 0")
+            p["scale_min"], p["scale_max"] = min(a, b), max(a, b)
+        elif k == "step":
+            p["scale_step"] = max(0.01, _float(v, "scale step"))
+        elif k in ("tol", "tolerance"):
+            p["tolerance"] = max(0, min(100, _float(v, "tolerance")))
+        elif k == "region":
+            _region(v, p)
+        elif k == "method":
+            mv = v.lower()
+            if mv not in ("ccoeff", "sqdiff"):
+                raise DslError("Method must be CCOEFF or SQDIFF")
+            p["method"] = mv
+        elif k in ("gray", "grayscale", "grey"):
+            p["grayscale"] = _bool(v)
+        elif k in ("colorcheck", "colourcheck"):
+            p["color_check"] = _bool(v)
+        elif k in extra_ok:
+            continue
+        else:
+            raise DslError(f"Unknown option '{k}'")
+
+
+def _button(word: str) -> str:
+    w = (word or "left").lower()
+    if w not in ("left", "right", "middle"):
+        raise DslError(f"Mouse button must be LEFT, RIGHT or MIDDLE (got '{word}')")
+    return w
+
+
+def parse_line(body: str) -> Step:
+    body = body.strip()
+    if not body:
+        raise DslError("Empty line")
+    up = body.upper()
+    words = body.split()
+    kw = words[0].upper()
+
+    # ---- statements with free-form expressions are parsed with regexes first
+    m = re.match(r"^SET\s+\$?([A-Za-z_]\w*)\s*=\s*(.+)$", body, re.I)
+    if m:
+        return Step.new(T.SET_VAR, name=m.group(1), expr=m.group(2).strip())
+    if kw == "SET":
+        raise DslError("SET syntax: SET $name = value")
+    m = re.match(r"^(LABEL|GOTO)\s*:?\s*([^\s:]+)\s*$", body, re.I)
+    if m:
+        return Step.new(T.LABEL if m.group(1).upper() == "LABEL" else T.GOTO, name=m.group(2))
+    if kw in ("LABEL", "GOTO"):
+        raise DslError(f"{kw} syntax: {kw} : name")
+    if kw == "IF":
+        rest = body[2:].strip()
+        r_up = rest.upper()
+        if r_up.startswith("IMAGE"):
+            main, opts = split_opts(rest)
+            m = re.match(r"^IMAGE\s+(NOT\s+)?FOUND\s+", main, re.I)
+            if not m:
+                raise DslError('Syntax: IF IMAGE FOUND "file.png" [options]')
+            st = Step.new(T.IF_IMAGE, template=_string(main, "image file name"), negate=bool(m.group(1)))
+            _apply_image_opts(opts, st.params)
+            return st
+        if r_up.startswith("TEXT"):
+            main, opts = split_opts(rest)
+            m = re.match(r"^TEXT\s+(NOT\s+)?FOUND\s+", main, re.I)
+            if not m:
+                raise DslError('Syntax: IF TEXT FOUND "text" [Region: ...]')
+            st = Step.new(T.IF_TEXT, text=_string(main), negate=bool(m.group(1)))
+            for k, v in opts.items():
+                if k == "region":
+                    _region(v, st.params)
+                elif k == "case":
+                    st.params["case"] = _bool(v)
+                else:
+                    raise DslError(f"Unknown option '{k}'")
+            return st
+        if r_up.startswith("PIXEL"):
+            main, opts = split_opts(rest)
+            m = re.match(r"^PIXEL\s+(?:COLOU?R\s+)?(?:AT\s+)?\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)\s+"
+                         r"(NOT\s+)?(?:MATCHES|==|=|IS)\s+#?([0-9a-fA-F]{6})\s*$", main, re.I)
+            if not m:
+                raise DslError("Syntax: IF PIXEL AT (x, y) MATCHES #RRGGBB [Tol: 10%]")
+            st = Step.new(T.IF_PIXEL, x=int(m.group(1)), y=int(m.group(2)),
+                          negate=bool(m.group(3)), color="#" + m.group(4).upper())
+            for k, v in opts.items():
+                if k in ("tol", "tolerance"):
+                    st.params["tolerance"] = max(0, min(100, _float(v, "tolerance")))
+                else:
+                    raise DslError(f"Unknown option '{k}'")
+            return st
+        m = re.match(r"^(?:VAR(?:IABLE)?\s+)?\$?([A-Za-z_]\w*)\s*(==|!=|>=|<=|>|<|=)\s*(.+)$", rest, re.I)
+        if m:
+            op = "==" if m.group(2) == "=" else m.group(2)
+            return Step.new(T.IF_VAR, name=m.group(1), op=op, value=m.group(3).strip())
+        raise DslError("Unknown IF. Use IF $var == value, IF IMAGE FOUND, IF PIXEL AT, IF TEXT FOUND")
+
+    main, opts = split_opts(body)
+    mwords = main.split()
+    rest = main[len(mwords[0]):].strip() if mwords else ""
+
+    if kw == "MOVE":
+        x, y = _point(rest)
+        st = Step.new(T.MOUSE, action="move", x=x, y=y)
+        for k, v in opts.items():
+            if k == "duration":
+                st.params["duration"] = max(0, _int(v))
+            else:
+                raise DslError(f"Unknown option '{k}'")
+        return st
+    if kw == "CLICK" and len(mwords) > 1 and mwords[1].upper() == "MATCH":
+        btn = _button(mwords[2]) if len(mwords) > 2 else "left"
+        st = Step.new(T.CLICK_MATCH, button=btn)
+        for k, v in opts.items():
+            if k == "type":
+                a = v.lower().replace(" click", "").replace("doubleclick", "double")
+                if a not in ("click", "double", "move"):
+                    raise DslError("Type must be Click, Double or Move")
+                st.params["action"] = a
+            elif k == "offset":
+                x, y = _point(v)
+                st.params["offset_x"], st.params["offset_y"] = x, y
+            elif k == "random":
+                st.params["random"] = max(0, _int(v))
+            else:
+                raise DslError(f"Unknown option '{k}'")
+        return st
+    if kw in ("CLICK", "DOUBLECLICK", "MOUSEDOWN", "MOUSEUP"):
+        if opts:
+            raise DslError(f"{kw} takes no options")
+        btn_word = None
+        if len(mwords) > 1 and not mwords[1].startswith("("):
+            btn_word = mwords[1]
+        x, y = _point(rest, required=False)
+        action = {"CLICK": "click", "DOUBLECLICK": "double", "MOUSEDOWN": "down", "MOUSEUP": "up"}[kw]
+        return Step.new(T.MOUSE, action=action, button=_button(btn_word), x=x, y=y)
+    if kw == "SCROLL":
+        if len(mwords) < 2:
+            raise DslError("Syntax: SCROLL <amount> [(x, y)]   (positive = up)")
+        x, y = _point(rest, required=False)
+        return Step.new(T.MOUSE, action="scroll", amount=_int(mwords[1], "scroll amount"), x=x, y=y)
+    if kw == "KEY":
+        if len(mwords) < 3:
+            raise DslError('Syntax: KEY PRESS "a"   /   KEY DOWN "shift"   /   KEY UP "shift"')
+        a = mwords[1].lower()
+        if a not in ("press", "down", "up"):
+            raise DslError("KEY action must be PRESS, DOWN or UP")
+        m = _STR.search(main)
+        key = _unq(m.group(1)) if m else mwords[2]
+        st = Step.new(T.KEY, action=a, key=key.strip().lower() if len(key.strip()) > 1 else key)
+        for k, v in opts.items():
+            if k == "hold":
+                st.params["hold"] = max(0, _int(v))
+            else:
+                raise DslError(f"Unknown option '{k}'")
+        return st
+    if kw == "TYPE":
+        st = Step.new(T.TYPE, text=_string(main))
+        for k, v in opts.items():
+            if k == "interval":
+                st.params["interval"] = max(0, _int(v))
+            else:
+                raise DslError(f"Unknown option '{k}'")
+        return st
+    if kw == "WAIT":
+        if len(mwords) >= 2 and mwords[1].upper() == "RANDOM":
+            nums = re.findall(r"\d+", main)
+            if len(nums) != 2:
+                raise DslError("Syntax: WAIT RANDOM <min_ms> <max_ms>")
+            a, b = int(nums[0]), int(nums[1])
+            return Step.new(T.RANDOM_WAIT, min=min(a, b), max=max(a, b))
+        if len(mwords) != 2:
+            raise DslError("Syntax: WAIT <ms>")
+        return Step.new(T.WAIT, ms=max(0, _int(mwords[1], "duration in ms")))
+    if kw in ("FIND", "SEARCH"):
+        m = re.match(r"^(?:FIND|SEARCH)\s+(?:FOR\s+)?IMAGE\s+", main, re.I)
+        if not m:
+            raise DslError('Syntax: FIND IMAGE "file.png" [options]')
+        st = Step.new(T.FIND_IMAGE, template=_string(main, "image file name"))
+        extra = ("then", "offset", "random", "timeout", "onfail")
+        _apply_image_opts(opts, st.params, extra_ok=extra)
+        for k, v in opts.items():
+            lv = v.strip().lower()
+            if k == "then":
+                lv = lv.replace("click ", "").replace("doubleclick", "double").replace("double click", "double")
+                if lv not in ("none", "move", "left", "right", "middle", "double"):
+                    raise DslError("Then must be None, Move, Click Left/Right/Middle or Double Click")
+                st.params["then"] = lv
+            elif k == "offset":
+                st.params["offset_x"], st.params["offset_y"] = _point(v)
+            elif k == "random":
+                st.params["random"] = max(0, _int(v))
+            elif k == "timeout":
+                st.params["timeout"] = max(0, _int(v))
+            elif k == "onfail":
+                if lv == "continue":
+                    st.params["on_fail"] = "continue"
+                elif lv == "stop":
+                    st.params["on_fail"] = "stop"
+                else:
+                    m2 = re.match(r"^goto\s*:?\s*(\S+)$", v.strip(), re.I)
+                    if not m2:
+                        raise DslError("OnFail must be Continue, Stop or Goto <label>")
+                    st.params["on_fail"] = "goto"
+                    st.params["fail_label"] = m2.group(1)
+        return st
+    if up in ("ELSE",):
+        return Step.new(T.ELSE)
+    if up in ("ENDIF", "END IF"):
+        return Step.new(T.ENDIF)
+    if kw == "REPEAT":
+        if len(mwords) != 2:
+            raise DslError("Syntax: REPEAT <count>  or  REPEAT INFINITE")
+        v = mwords[1].upper()
+        if v in ("INFINITE", "FOREVER", "∞"):
+            return Step.new(T.REPEAT, count=-1)
+        return Step.new(T.REPEAT, count=max(0, _int(v, "repeat count")))
+    if up in ("END REPEAT", "ENDREPEAT", "END_REPEAT"):
+        return Step.new(T.END_REPEAT)
+    if up == "BREAK":
+        return Step.new(T.BREAK)
+    if up == "STOP":
+        return Step.new(T.STOP)
+    if kw == "LOG":
+        return Step.new(T.LOG, message=_string(main))
+    raise DslError(f"Unknown command '{words[0]}'")
+
+
+def parse_script(text: str) -> tuple[list[Step], list[tuple[int, str]]]:
+    """Return (steps, errors).  errors = [(line_number_1_based, message)]."""
+    steps: list[Step] = []
+    errors: list[tuple[int, str]] = []
+    for ln, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        enabled = True
+        if line.startswith("//"):
+            enabled = False
+            line = line[2:].strip()
+            if not line:
+                continue
+        try:
+            if line.startswith("#"):
+                st = Step.new(T.COMMENT, text=line[1:].strip())
+            else:
+                body, comment = split_comment(line)
+                st = parse_line(body)
+                st.comment = comment
+            st.enabled = enabled
+            steps.append(st)
+        except DslError as e:
+            errors.append((ln, str(e)))
+    return steps, errors
+
+
+DSL_HELP = """\
+MOUSE        MOVE (x, y) [Duration: 200]
+             CLICK LEFT (x, y)        CLICK RIGHT          (no point = current position)
+             DOUBLECLICK LEFT (x, y)  MOUSEDOWN LEFT (x, y)  MOUSEUP LEFT (x, y)
+             SCROLL 3 (x, y)          (positive = up, negative = down)
+             CLICK MATCH LEFT [Type: Double, Offset: (0, 10), Random: 5]
+KEYBOARD     KEY PRESS "e" [Hold: 50]   KEY DOWN "shift"   KEY UP "shift"   KEY PRESS "ctrl+c"
+             TYPE "hello {$count}" [Interval: 20]
+TIMING       WAIT 1500                 WAIT RANDOM 500 1500
+LOGIC        LABEL : roam_loop         GOTO : roam_loop
+             SET $count = $count + 1   SET $name = "Bob"   SET $ok = true
+             IF $count >= 5  ...  ELSE  ...  ENDIF
+             REPEAT 10 ... END REPEAT  REPEAT INFINITE ... BREAK ... END REPEAT
+PIXEL        IF PIXEL AT (x, y) MATCHES #FF8800 [Tol: 10%]     IF PIXEL AT (x, y) NOT MATCHES ...
+IMAGE        IF IMAGE FOUND "enemy.png" [Mask: Diamond, Scale: 0.50-1.50, Tol: 20%, Region: (100,200,400,400)]
+             IF IMAGE NOT FOUND "x.png" [Region: Monitor 2]
+             FIND IMAGE "btn.png" [Tol: 15%, Then: Click Left, Timeout: 5000, OnFail: Goto retry]
+             options: Mask: Rectangle|Circle|Diamond|Freeform  Scale: a-b  Step: 0.05  Tol: n%
+                      Region: Desktop|Monitor N|(x,y,w,h)  Method: CCOEFF|SQDIFF  Gray: yes  ColorCheck: yes
+OCR          IF TEXT FOUND "Victory" [Region: (0,0,800,200), Case: no]
+MISC         LOG "count is {$count}"   STOP   # comment   // disabled line   step ; trailing note
+VARIABLES    set automatically: $found $match_x $match_y $match_conf $match_scale $mouse_x $mouse_y
+             $loop (current REPEAT iteration, starting at 1)  $ocr_text
+"""

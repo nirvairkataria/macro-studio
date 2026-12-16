@@ -1,0 +1,697 @@
+"""
+engine.py - background playback (QThread).
+
+Supports nested IF/ELSE/ENDIF, REPEAT/END REPEAT/BREAK, LABEL/GOTO, variables
+with safe expression evaluation, image/pixel/OCR conditions, single stepping,
+pause/resume, speed multiplier and emergency stop.
+"""
+from __future__ import annotations
+
+import ast
+import math
+import operator
+import random
+import re
+import sys
+import threading
+import time
+import traceback
+
+from PySide6.QtCore import QThread, Signal
+
+import vision
+from hotkeys import name_to_pynput, normalize_key
+from models import IF_TYPES, T, Step, analyze
+
+
+# --------------------------------------------------------------------------- #
+#  Safe expression evaluator
+# --------------------------------------------------------------------------- #
+class ExprError(Exception):
+    pass
+
+
+_VAR_RE = re.compile(r"\$([A-Za-z_]\w*)")
+_BIN = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow}
+_CMP = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le,
+        ast.Gt: operator.gt, ast.GtE: operator.ge}
+_FUNCS = {"int": int, "float": float, "str": str, "round": round, "abs": abs, "min": min, "max": max,
+          "len": len, "random": lambda a=0, b=1: random.randint(int(a), int(b)),
+          "upper": lambda s: str(s).upper(), "lower": lambda s: str(s).lower(),
+          "contains": lambda a, b: str(b).lower() in str(a).lower(), "sqrt": math.sqrt}
+_WORDS = {"true": True, "false": False, "yes": True, "no": False, "on": True, "off": False,
+          "none": None, "null": None}
+
+
+def coerce(v):
+    """Turn numeric-looking strings into numbers."""
+    if isinstance(v, str):
+        s = v.strip()
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                return float(s)
+            except ValueError:
+                return v
+    return v
+
+
+def evaluate(expr: str, variables: dict):
+    expr = str(expr).strip()
+    if expr == "":
+        return ""
+    src = _VAR_RE.sub(lambda m: f"__v_{m.group(1)}", expr)
+    try:
+        tree = ast.parse(src, mode="eval")
+    except SyntaxError:
+        return expr   # treat as a plain string:  SET $name = hello world
+
+    def ev(n):
+        if isinstance(n, ast.Expression):
+            return ev(n.body)
+        if isinstance(n, ast.Constant):
+            return n.value
+        if isinstance(n, ast.Name):
+            if n.id.startswith("__v_"):
+                return variables.get(n.id[4:], 0)
+            low = n.id.lower()
+            if low in _WORDS:
+                return _WORDS[low]
+            return n.id   # bare word -> string
+        if isinstance(n, ast.BinOp) and type(n.op) in _BIN:
+            a, b = ev(n.left), ev(n.right)
+            if isinstance(n.op, ast.Add) and (isinstance(a, str) or isinstance(b, str)):
+                na, nb = coerce(a), coerce(b)
+                if isinstance(na, (int, float)) and isinstance(nb, (int, float)) \
+                        and not isinstance(na, bool) and not isinstance(nb, bool):
+                    return na + nb
+                return f"{a}{b}"
+            a, b = coerce(a), coerce(b)
+            if isinstance(n.op, ast.Pow) and isinstance(b, (int, float)) and abs(b) > 64:
+                raise ExprError("exponent too large")
+            try:
+                return _BIN[type(n.op)](a, b)
+            except ZeroDivisionError:
+                raise ExprError("division by zero")
+            except TypeError as e:
+                raise ExprError(str(e))
+        if isinstance(n, ast.UnaryOp):
+            v = coerce(ev(n.operand))
+            if isinstance(n.op, ast.USub):
+                return -v
+            if isinstance(n.op, ast.UAdd):
+                return +v
+            if isinstance(n.op, ast.Not):
+                return not v
+        if isinstance(n, ast.BoolOp):
+            vals = [ev(x) for x in n.values]
+            return all(vals) if isinstance(n.op, ast.And) else any(vals)
+        if isinstance(n, ast.Compare):
+            left = coerce(ev(n.left))
+            for op, comp in zip(n.ops, n.comparators):
+                right = coerce(ev(comp))
+                if type(op) not in _CMP or not compare(left, _CMP_NAME[type(op)], right):
+                    return False
+                left = right
+            return True
+        if isinstance(n, ast.IfExp):
+            return ev(n.body) if ev(n.test) else ev(n.orelse)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in _FUNCS:
+            return _FUNCS[n.func.id](*[coerce(ev(a)) if n.func.id not in ("str", "len", "upper", "lower", "contains")
+                                       else ev(a) for a in n.args])
+        raise ExprError(f"unsupported expression: {expr}")
+
+    return ev(tree)
+
+
+_CMP_NAME = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
+
+
+def compare(a, op: str, b) -> bool:
+    a, b = coerce(a), coerce(b)
+    if isinstance(a, bool) or isinstance(b, bool):
+        a, b = bool(a) if not isinstance(a, str) else a.lower() in ("true", "1", "yes"), \
+            bool(b) if not isinstance(b, str) else b.lower() in ("true", "1", "yes")
+    num = (int, float)
+    if not (isinstance(a, num) and isinstance(b, num)):
+        if op in ("==", "!="):
+            r = str(a).lower() == str(b).lower()
+            return r if op == "==" else not r
+        a, b = str(a), str(b)
+    try:
+        return {"==": a == b, "!=": a != b, ">": a > b, "<": a < b, ">=": a >= b, "<=": a <= b}[op]
+    except TypeError:
+        return False
+
+
+def interpolate(text: str, variables: dict) -> str:
+    return re.sub(r"\{\$([A-Za-z_]\w*)\}", lambda m: str(variables.get(m.group(1), "")), str(text))
+
+
+# --------------------------------------------------------------------------- #
+#  Input backend
+# --------------------------------------------------------------------------- #
+class InputBackend:
+    """Mouse via pynput (SetCursorPos on Windows -> multi-monitor safe),
+    buttons + keys via pydirectinput (hardware scan codes) when available."""
+
+    def __init__(self, key_backend="directinput"):
+        from pynput import keyboard, mouse
+        self._mouse = mouse.Controller()
+        self._kb = keyboard.Controller()
+        self._Button = mouse.Button
+        self.di = None
+        if sys.platform == "win32" and key_backend == "directinput":
+            try:
+                import pydirectinput
+                pydirectinput.PAUSE = 0
+                pydirectinput.FAILSAFE = False
+                self.di = pydirectinput
+            except Exception:
+                self.di = None
+        self.held_keys: set[str] = set()
+        self.held_buttons: set[str] = set()
+
+    # ---- mouse --------------------------------------------------------
+    def position(self) -> tuple[int, int]:
+        x, y = self._mouse.position
+        return int(x), int(y)
+
+    def move(self, x, y, duration_ms=0, sleeper=None):
+        x, y = int(x), int(y)
+        if duration_ms and duration_ms > 0:
+            sx, sy = self.position()
+            steps = max(2, int(duration_ms / 10))
+            for i in range(1, steps + 1):
+                t = i / steps
+                t = t * t * (3 - 2 * t)  # smoothstep
+                self._mouse.position = (int(sx + (x - sx) * t), int(sy + (y - sy) * t))
+                if sleeper:
+                    if not sleeper(duration_ms / steps):
+                        return
+                else:
+                    time.sleep(duration_ms / steps / 1000)
+        self._mouse.position = (x, y)
+
+    def button_down(self, btn):
+        if self.di:
+            self.di.mouseDown(button=btn, _pause=False)
+        else:
+            self._mouse.press(getattr(self._Button, btn))
+        self.held_buttons.add(btn)
+
+    def button_up(self, btn):
+        if self.di:
+            self.di.mouseUp(button=btn, _pause=False)
+        else:
+            self._mouse.release(getattr(self._Button, btn))
+        self.held_buttons.discard(btn)
+
+    def click(self, btn, count=1):
+        for i in range(count):
+            self.button_down(btn)
+            time.sleep(0.02)
+            self.button_up(btn)
+            if i + 1 < count:
+                time.sleep(0.05)
+
+    def scroll(self, amount):
+        self._mouse.scroll(0, int(amount))
+
+    # ---- keyboard -----------------------------------------------------
+    def key_down(self, name):
+        n = normalize_key(name)
+        if self.di and (n in self.di.KEYBOARD_MAPPING):
+            self.di.keyDown(n, _pause=False)
+        else:
+            self._kb.press(name_to_pynput(n))
+        self.held_keys.add(n)
+
+    def key_up(self, name):
+        n = normalize_key(name)
+        if self.di and (n in self.di.KEYBOARD_MAPPING):
+            self.di.keyUp(n, _pause=False)
+        else:
+            self._kb.release(name_to_pynput(n))
+        self.held_keys.discard(n)
+
+    def key_press(self, combo: str, hold_ms=0, sleeper=None):
+        parts = [p for p in re.split(r"\+(?!$)", str(combo)) if p] if len(combo) > 1 else [combo]
+        for p in parts:
+            self.key_down(p)
+        if hold_ms:
+            if sleeper:
+                sleeper(hold_ms)
+            else:
+                time.sleep(hold_ms / 1000)
+        else:
+            time.sleep(0.02)
+        for p in reversed(parts):
+            self.key_up(p)
+
+    def type_text(self, text, interval_ms=0, sleeper=None):
+        for ch in text:
+            if ch == "\n":
+                self.key_press("enter")
+            else:
+                self._kb.type(ch)  # unicode-safe
+            if interval_ms:
+                if sleeper:
+                    if not sleeper(interval_ms):
+                        return
+                else:
+                    time.sleep(interval_ms / 1000)
+
+    def release_all(self):
+        for k in list(self.held_keys):
+            try:
+                self.key_up(k)
+            except Exception:
+                pass
+        for b in list(self.held_buttons):
+            try:
+                self.button_up(b)
+            except Exception:
+                pass
+
+
+# --------------------------------------------------------------------------- #
+#  Playback engine
+# --------------------------------------------------------------------------- #
+class StopMacro(Exception):
+    pass
+
+
+class PlaybackEngine(QThread):
+    line_changed = Signal(int)
+    log = Signal(str, str)               # level, message   (info|ok|warn|error|match)
+    variables_changed = Signal(dict)
+    match_found = Signal(object)         # vision.MatchResult (for on-screen highlight)
+    state_changed = Signal(str)          # running | paused | stepping
+    finished_run = Signal(str)           # reason text
+
+    def __init__(self, steps: list[Step], assets_dir: str, settings: dict, start: int = 0, speed: float = 1.0,
+                 loops: int = 1, step_mode: bool = False, test_index: int | None = None,
+                 initial_vars: dict | None = None, backend=None, parent=None):
+        super().__init__(parent)
+        self.steps = [s.clone() for s in steps]
+        self.assets_dir = assets_dir
+        self.settings = settings
+        self.start_index = max(0, int(start))
+        self.speed = max(0.05, float(speed))
+        self.loops = int(loops)
+        self.test_index = test_index
+        self.vars: dict = dict(initial_vars or {})
+        self.backend = backend
+        self._stop = threading.Event()
+        self._run = threading.Event()   # set = not paused
+        self._run.set()
+        self._step_mode = step_mode
+        self._step_token = threading.Event()
+        self._last_line_emit = 0.0
+        self.last_match: vision.MatchResult | None = None
+        self.struct = analyze(self.steps)
+
+    # ---- external controls (called from the GUI thread) -------------------
+    def stop(self):
+        self._stop.set()
+        self._run.set()
+        self._step_token.set()
+
+    def pause(self):
+        self._run.clear()
+        self.state_changed.emit("paused")
+
+    def resume(self):
+        self._step_mode = False
+        self._run.set()
+        self._step_token.set()
+        self.state_changed.emit("running")
+
+    def toggle_pause(self):
+        if self._run.is_set() and not self._step_mode:
+            self.pause()
+        else:
+            self.resume()
+
+    def step_once(self):
+        """Run exactly one line then pause again."""
+        self._step_mode = True
+        self._run.set()
+        self._step_token.set()
+
+    def set_speed(self, speed: float):
+        self.speed = max(0.05, float(speed))
+
+    @property
+    def is_paused(self):
+        return not self._run.is_set() or self._step_mode
+
+    # ---- helpers ---------------------------------------------------------
+    def _check(self):
+        if self._stop.is_set():
+            raise StopMacro("stopped")
+        if not self._run.is_set():
+            self._run.wait()
+            if self._stop.is_set():
+                raise StopMacro("stopped")
+
+    def sleep(self, ms: float, scaled=True) -> bool:
+        """Interruptible sleep. Returns False when stopped."""
+        ms = float(ms) / (self.speed if scaled else 1.0)
+        end = time.perf_counter() + ms / 1000.0
+        while True:
+            if self._stop.is_set():
+                raise StopMacro("stopped")
+            if not self._run.is_set():
+                paused_at = time.perf_counter()
+                self._run.wait()
+                end += time.perf_counter() - paused_at
+                continue
+            left = end - time.perf_counter()
+            if left <= 0:
+                return True
+            time.sleep(min(left, 0.01))
+
+    def _emit_line(self, i: int, force=False):
+        now = time.perf_counter()
+        if force or now - self._last_line_emit > 0.03:
+            self._last_line_emit = now
+            self.line_changed.emit(i)
+
+    def _emit_vars(self):
+        self.variables_changed.emit(dict(self.vars))
+
+    def _info(self, msg):
+        self.log.emit("info", msg)
+
+    def _set_match_vars(self, res: vision.MatchResult):
+        self.vars["found"] = 1 if res.found else 0
+        self.vars["match_conf"] = round(res.confidence * 100, 1)
+        self.vars["match_scale"] = round(res.scale, 2)
+        if res.found:
+            self.vars["match_x"], self.vars["match_y"] = res.cx, res.cy
+        self._emit_vars()
+
+    def _image_search(self, i: int, s: Step) -> vision.MatchResult:
+        res = vision.find_image(self.assets_dir, s.params, fast=bool(self.settings.get("fast_search", True)),
+                                stop_event=self._stop)
+        self.log.emit("match", f"L{i + 1} {s.params.get('template')}: {res.summary()}")
+        self._set_match_vars(res)
+        if res.found:
+            self.last_match = res
+            if self.settings.get("highlight_matches", True):
+                self.match_found.emit(res)
+        return res
+
+    def _match_point(self, offset_x=0, offset_y=0, radius=0):
+        m = self.last_match
+        x, y = m.cx + int(offset_x), m.cy + int(offset_y)
+        if radius and radius > 0:
+            ang = random.uniform(0, 2 * math.pi)
+            r = radius * math.sqrt(random.random())
+            x += int(r * math.cos(ang))
+            y += int(r * math.sin(ang))
+        return x, y
+
+    def _click_delay(self):
+        d = int(self.settings.get("click_delay_ms", 15) or 0)
+        if d:
+            self.sleep(d, scaled=False)
+
+    # ---- condition evaluation ------------------------------------------
+    def eval_condition(self, i: int, s: Step) -> bool:
+        p = s.params
+        if s.type == T.IF_VAR:
+            left = self.vars.get(str(p.get("name", "")), 0)
+            right = evaluate(p.get("value", ""), self.vars)
+            r = compare(left, p.get("op", "=="), right)
+            self._info(f"L{i + 1} IF ${p.get('name')} ({left!r}) {p.get('op')} {right!r} → {r}")
+            return r
+        if s.type == T.IF_PIXEL:
+            rgb = vision.get_pixel(int(p.get("x", 0)), int(p.get("y", 0)))
+            ok = vision.color_matches(rgb, vision.hex_to_rgb(p.get("color", "#FFFFFF")), p.get("tolerance", 10))
+            self.vars["pixel_color"] = vision.rgb_to_hex(rgb)
+            self._emit_vars()
+            r = (not ok) if p.get("negate") else ok
+            self._info(f"L{i + 1} pixel ({p.get('x')}, {p.get('y')}) = {vision.rgb_to_hex(rgb)} "
+                       f"vs {p.get('color')} → {r}")
+            return r
+        if s.type == T.IF_IMAGE:
+            res = self._image_search(i, s)
+            return (not res.found) if p.get("negate") else res.found
+        if s.type == T.IF_TEXT:
+            rect = vision.resolve_region(p)
+            text = vision.ocr_region(rect, self.settings.get("ocr_engine", "auto"),
+                                     self.settings.get("tesseract_cmd", ""))
+            self.vars["ocr_text"] = " ".join(text.split())[:200]
+            self._emit_vars()
+            needle = str(p.get("text", ""))
+            hay = text
+            if not p.get("case"):
+                needle, hay = needle.lower(), hay.lower()
+            found = needle in hay
+            self._info(f"L{i + 1} OCR read: {self.vars['ocr_text']!r} → {'found' if found else 'not found'}")
+            return (not found) if p.get("negate") else found
+        return False
+
+    # ---- main loop -----------------------------------------------------
+    def run(self):
+        reason = "Finished"
+        try:
+            if self.backend is None:
+                self.backend = InputBackend(self.settings.get("key_backend", "directinput"))
+            if self.test_index is not None:
+                self._test_step(self.test_index)
+                reason = "Test finished"
+            else:
+                if not self.struct.ok:
+                    i, msg = sorted(self.struct.errors.items())[0]
+                    raise RuntimeError(f"Line {i + 1}: {msg}")
+                loop = 0
+                while self.loops <= 0 or loop < self.loops:
+                    loop += 1
+                    if self.loops != 1:
+                        self._info(f"── Playback loop {loop}{'' if self.loops <= 0 else f' / {self.loops}'} ──")
+                    stopped = self._execute(self.start_index if loop == 1 else 0)
+                    if stopped:
+                        break
+        except StopMacro:
+            reason = "Stopped"
+        except Exception as e:
+            reason = f"Error: {e}"
+            self.log.emit("error", f"{e}")
+            if not isinstance(e, (vision.VisionError, ExprError, RuntimeError)):
+                self.log.emit("error", traceback.format_exc(limit=3))
+        finally:
+            try:
+                if self.backend:
+                    self.backend.release_all()
+            except Exception:
+                pass
+            self.line_changed.emit(-1)
+            self.finished_run.emit(reason)
+
+    def _execute(self, pc: int) -> bool:
+        """Run the program once. Returns True if a STOP step ended it."""
+        steps, st = self.steps, self.struct
+        n = len(steps)
+        rep_counters: dict[int, list] = {}   # repeat_idx -> [remaining, iteration]
+        counter = 0
+        while 0 <= pc < n:
+            self._check()
+            s = steps[pc]
+            if not s.enabled or s.type in (T.COMMENT, T.LABEL, T.ENDIF):
+                pc += 1
+                continue
+            if self._step_mode:
+                self._emit_line(pc, force=True)
+                self.state_changed.emit("stepping")
+                self._step_token.clear()
+                self._step_token.wait()
+                self._check()
+            else:
+                slow = s.type in (T.WAIT, T.RANDOM_WAIT, T.FIND_IMAGE, T.IF_IMAGE, T.IF_TEXT, T.TYPE)
+                self._emit_line(pc, force=slow)
+            counter += 1
+            if counter % 2000 == 0:
+                time.sleep(0.001)   # keep the UI responsive in tight GOTO loops
+            t = s.type
+            p = s.params
+            nxt = pc + 1
+
+            if t in IF_TYPES:
+                if not self.eval_condition(pc, s):
+                    else_i, end_i = st.if_map[pc]
+                    nxt = (else_i + 1) if else_i is not None else end_i + 1
+            elif t == T.ELSE:
+                nxt = st.else_map[pc] + 1
+            elif t == T.REPEAT:
+                c = int(p.get("count", 1))
+                if c == 0:
+                    nxt = st.rep_end[pc] + 1
+                else:
+                    rep_counters[pc] = [c, 1]
+                    self.vars["loop"] = 1
+            elif t == T.END_REPEAT:
+                o = st.end_rep[pc]
+                ctr = rep_counters.get(o)
+                if ctr is not None:
+                    if ctr[0] < 0 or ctr[0] > 1:
+                        if ctr[0] > 0:
+                            ctr[0] -= 1
+                        ctr[1] += 1
+                        self.vars["loop"] = ctr[1]
+                        nxt = o + 1
+                    else:
+                        rep_counters.pop(o, None)
+                        self._restore_loop_var(rep_counters)
+            elif t == T.BREAK:
+                end = st.break_end[pc]
+                rep_counters.pop(st.end_rep[end], None)
+                self._restore_loop_var(rep_counters)
+                nxt = end + 1
+            elif t == T.GOTO:
+                target = st.labels[str(p.get("name", "")).strip()]
+                nxt = target + 1
+                self._prune_repeats(rep_counters, target)
+            elif t == T.STOP:
+                self._info(f"L{pc + 1} STOP")
+                return True
+            elif t == T.FIND_IMAGE:
+                res = self._find_image(pc, s)
+                if not res.found:
+                    of = p.get("on_fail", "continue")
+                    if of == "stop":
+                        self.log.emit("warn", f"L{pc + 1} image not found → stopping macro")
+                        return True
+                    if of == "goto":
+                        target = st.labels[str(p.get("fail_label", "")).strip()]
+                        nxt = target + 1
+                        self._prune_repeats(rep_counters, target)
+            else:
+                self._do_action(pc, s)
+            pc = nxt
+        return False
+
+    def _restore_loop_var(self, rep_counters):
+        if rep_counters:
+            last = max(rep_counters)
+            self.vars["loop"] = rep_counters[last][1]
+        else:
+            self.vars.pop("loop", None)
+
+    def _prune_repeats(self, rep_counters: dict, target: int):
+        for o in list(rep_counters):
+            end = self.struct.rep_end.get(o, -1)
+            if not (o < target <= end):
+                rep_counters.pop(o, None)
+        self._restore_loop_var(rep_counters)
+
+    def _find_image(self, i: int, s: Step) -> vision.MatchResult:
+        p = s.params
+        timeout = int(p.get("timeout", 0) or 0)
+        deadline = time.perf_counter() + timeout / 1000.0
+        interval = int(self.settings.get("search_interval_ms", 100) or 100)
+        while True:
+            res = self._image_search(i, s)
+            if res.found or time.perf_counter() >= deadline:
+                break
+            self.sleep(interval, scaled=False)
+        if res.found:
+            then = p.get("then", "none")
+            if then != "none":
+                x, y = self._match_point(p.get("offset_x", 0), p.get("offset_y", 0), p.get("random", 0))
+                self.backend.move(x, y)
+                if then in ("left", "right", "middle"):
+                    self._click_delay()
+                    self.backend.click(then)
+                elif then == "double":
+                    self._click_delay()
+                    self.backend.click("left", 2)
+        return res
+
+    def _do_action(self, i: int, s: Step):
+        p = s.params
+        t = s.type
+        b = self.backend
+        if t == T.MOUSE:
+            a = p.get("action", "click")
+            btn = p.get("button", "left")
+            has_pt = p.get("x") is not None and p.get("y") is not None
+            if has_pt:
+                dur = int(p.get("duration", 0) or 0) if a == "move" else 0
+                b.move(p["x"], p["y"], dur / self.speed if dur else 0,
+                       sleeper=lambda ms: self.sleep(ms, scaled=False))
+                if a != "move":
+                    self._click_delay()
+            if a == "click":
+                b.click(btn)
+            elif a == "double":
+                b.click(btn, 2)
+            elif a == "down":
+                b.button_down(btn)
+            elif a == "up":
+                b.button_up(btn)
+            elif a == "scroll":
+                b.scroll(int(p.get("amount", 3)))
+        elif t == T.CLICK_MATCH:
+            if self.last_match is None:
+                self.log.emit("warn", f"L{i + 1} no image has been matched yet - click skipped")
+                return
+            x, y = self._match_point(p.get("offset_x", 0), p.get("offset_y", 0), p.get("random", 0))
+            b.move(x, y)
+            a = p.get("action", "click")
+            if a == "click":
+                self._click_delay()
+                b.click(p.get("button", "left"))
+            elif a == "double":
+                self._click_delay()
+                b.click(p.get("button", "left"), 2)
+        elif t == T.KEY:
+            a = p.get("action", "press")
+            key = str(p.get("key", ""))
+            if not key:
+                return
+            if a == "press":
+                b.key_press(key, int(p.get("hold", 0) or 0) / self.speed,
+                            sleeper=lambda ms: self.sleep(ms, scaled=False))
+            elif a == "down":
+                b.key_down(key)
+            else:
+                b.key_up(key)
+        elif t == T.TYPE:
+            b.type_text(interpolate(p.get("text", ""), self.vars), int(p.get("interval", 0) or 0),
+                        sleeper=lambda ms: self.sleep(ms))
+        elif t == T.WAIT:
+            self.sleep(int(p.get("ms", 0)))
+        elif t == T.RANDOM_WAIT:
+            lo, hi = int(p.get("min", 0)), int(p.get("max", 0))
+            self.sleep(random.randint(min(lo, hi), max(lo, hi)))
+        elif t == T.SET_VAR:
+            name = str(p.get("name", "")).strip()
+            val = evaluate(p.get("expr", ""), self.vars)
+            self.vars[name] = val
+            self._info(f"L{i + 1} ${name} = {val!r}")
+            self._emit_vars()
+        elif t == T.LOG:
+            self.log.emit("ok", interpolate(p.get("message", ""), self.vars))
+        mx, my = b.position()
+        self.vars["mouse_x"], self.vars["mouse_y"] = mx, my
+
+    def _test_step(self, i: int):
+        s = self.steps[i]
+        self.line_changed.emit(i)
+        if s.type in IF_TYPES:
+            r = self.eval_condition(i, s)
+            self.log.emit("ok" if r else "warn", f"Test L{i + 1}: condition is {'TRUE' if r else 'FALSE'}")
+        elif s.type == T.FIND_IMAGE:
+            res = self._find_image(i, s)
+            self.log.emit("ok" if res.found else "warn", f"Test L{i + 1}: {res.summary()}")
+        elif s.type in (T.GOTO, T.LABEL, T.ELSE, T.ENDIF, T.REPEAT, T.END_REPEAT, T.BREAK, T.STOP, T.COMMENT):
+            self._info(f"Test L{i + 1}: control-flow step - nothing to test on its own")
+        else:
+            self._do_action(i, s)
+            self.log.emit("ok", f"Test L{i + 1}: executed")
