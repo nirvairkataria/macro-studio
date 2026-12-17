@@ -164,7 +164,11 @@ class SnipOverlay(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
         g = screen.geometry()
         self.setScreen(screen)
-        self.setGeometry(g)
+        # One pixel taller than the monitor on purpose: a borderless window that exactly covers a monitor is taken
+        # for a fullscreen game by Windows / graphics drivers, and on some setups its picture then gets rescaled
+        # (shrunk with black bars, and the picked point drifts). The extra row is off-screen.
+        self.screen_size = (g.width(), g.height())
+        self.setGeometry(g.adjusted(0, 0, 0, 1))
         vx, vy = session.origin
         self.phys = session.full[mon["top"] - vy: mon["top"] - vy + mon["height"],
                                  mon["left"] - vx: mon["left"] - vx + mon["width"]]
@@ -226,7 +230,9 @@ class SnipOverlay(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.drawPixmap(self.rect(), self.bg)
+        sw, sh = self.screen_size
+        p.fillRect(self.rect(), QColor(0, 0, 0))
+        p.drawPixmap(QRectF(0, 0, sw, sh), self.bg, QRectF(0, 0, self.bg.width(), self.bg.height()))
         dim = QColor(10, 14, 22, 120)
         r = self._sel_rect()
         has_sel = (self.start is not None or self.poly) and r.width() > 1 and r.height() > 1 and self.mode != "point"
@@ -479,6 +485,29 @@ class SnipOverlay(QWidget):
         self.done.emit(res)
 
 
+log_hook = None          # set by the main window: callable(str) to note picker / screen details in its log
+_diag_done = False
+
+
+def _diag(session: "SnipSession"):
+    """Once per run: what Qt, the capture and the picker windows think the screens are (for display-scaling bugs)."""
+    global _diag_done
+    if _diag_done or not log_hook:
+        return
+    _diag_done = True
+    try:
+        parts = []
+        for ov in session.overlays:
+            scr, m = ov.scr, ov.mon
+            g, wg = scr.geometry(), ov.geometry()
+            parts.append(f"screen '{scr.name()}' {g.width()}×{g.height()} @({g.x()},{g.y()}) scale {scr.devicePixelRatio():g}"
+                         f" | capture {m['width']}×{m['height']} @({m['left']},{m['top']})"
+                         f" | picker window {wg.width()}×{wg.height()}")
+        log_hook("Picker: " + "  ·  ".join(parts))
+    except Exception as e:  # noqa: BLE001
+        log_hook(f"Picker: couldn't read screen details ({e})")
+
+
 class SnipSession(QObject):
     """Create with a mode, connect `finished`, call start().  finished(dict|None)."""
     finished = Signal(object)
@@ -529,6 +558,7 @@ class SnipSession(QObject):
                 ov.raise_()
                 ov.activateWindow()
                 ov.setFocus()
+        QTimer.singleShot(300, lambda: _diag(self))
 
     def set_mode(self, mode):
         self.mode = mode

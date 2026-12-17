@@ -827,6 +827,8 @@ class MainWindow(QMainWindow):
         self.after_on_stop = False         # ...also after Stop / an error
         self._full_run = False
 
+        import snipper
+        snipper.log_hook = lambda msg: self.log_message("info", msg)
         self.setWindowTitle(APP_NAME)
         self.resize(1280, 820)
         self.setWindowIcon(tool_icon("record", 64))
