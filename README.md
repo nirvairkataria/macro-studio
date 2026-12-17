@@ -100,6 +100,8 @@ A macro can control several windows, even two copies of the same game with the s
   window. Each window is outlined with its name so you can check, and *Swap* switches two of them. Windows
   are remembered by their Windows ID, which is different for every open window, so identical copies are never
   confused. Untick *Ask me every time* to skip the question while the same windows stay open.
+* *Pick* looks through overlays that cover the screen without being real windows: NVIDIA (GeForce / NVIDIA App),
+  Xbox Game Bar, click-through and invisible windows. The dialog says which ones it skipped.
 * Keep the windows side by side, not overlapping: searches read the screen, so a covered window can't be seen.
 * Code view: `FOCUS WINDOW "Storm"` and `Region: Window "Storm"`.
 

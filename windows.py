@@ -37,6 +37,48 @@ class WinInfo:
 
 
 # --------------------------------------------------------------------------- #
+#  Which window did the user mean? (skip overlays that cover the screen)
+# --------------------------------------------------------------------------- #
+WS_EX_TRANSPARENT = 0x20          # click-through
+WS_EX_TOOLWINDOW = 0x80           # not a taskbar / Alt+Tab window
+WS_EX_APPWINDOW = 0x40000
+WS_EX_NOACTIVATE = 0x08000000     # can never become the active window
+# Overlays drawn over games in their own always-on-top window. Most are also caught by their window style;
+# these names are a second line of defence.
+OVERLAY_CLASSES = {"cef-osc-widget"}                       # NVIDIA GeForce Experience / NVIDIA App overlay
+OVERLAY_PROCESSES = {"nvidia share.exe", "nvidia overlay.exe", "nvcontainer.exe", "gamebar.exe",
+                     "gamebarftserver.exe", "xboxgamebarwidgets.exe", "medal.exe", "overwolf.exe",
+                     "rtss.exe", "msiafterburner.exe"}
+
+
+def overlay_reason(c: dict) -> str | None:
+    """Why a window under the click is not a real program window (None = it is one).
+    c: {exstyle, cls, exe, alpha (0-255 or None)}."""
+    ex = int(c.get("exstyle", 0))
+    if str(c.get("cls", "")).lower() in OVERLAY_CLASSES or str(c.get("exe", "")).lower() in OVERLAY_PROCESSES:
+        return "overlay"
+    if ex & WS_EX_TRANSPARENT:
+        return "click-through overlay"
+    if c.get("alpha") == 0:
+        return "invisible"
+    if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) and not ex & WS_EX_APPWINDOW:
+        return "tool / overlay window"
+    return None
+
+
+def choose_window(cands: list[dict]) -> tuple[int, list[str]]:
+    """cands: windows under the click, front to back. Returns (hwnd of the first real program window or 0,
+    descriptions of the overlays skipped on the way)."""
+    skipped = []
+    for c in cands:
+        why = overlay_reason(c)
+        if why is None:
+            return int(c["hwnd"]), skipped
+        skipped.append(f"{c.get('exe') or c.get('cls') or c['hwnd']} ({why})")
+    return 0, skipped
+
+
+# --------------------------------------------------------------------------- #
 #  Platform backend
 # --------------------------------------------------------------------------- #
 class _WinBackend:
@@ -58,11 +100,12 @@ class _WinBackend:
         self.u32.GetForegroundWindow.restype = wintypes.HWND
 
     def window_at(self, x: int, y: int) -> int:
-        """Top-most visible window of another program under (x, y). Macro Studio's own windows (which may be
-        on top while you pick) and hidden / cloaked windows are skipped."""
+        """Top-most program window under (x, y). Skipped: Macro Studio's own windows (which may be on top while
+        you pick), hidden / cloaked windows, and overlays that cover the screen (NVIDIA, Game Bar, ...)."""
         ct, wt, u = self.ct, self.wt, self.u32
         own = self.k32.GetCurrentProcessId()
         found = []
+        u.GetWindowLongW.restype = ct.c_long
         proto = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
         def cb(h, _):
@@ -79,11 +122,30 @@ class _WinBackend:
             hv = int(h)
             rx, ry, rw, rh = self.rect(hv)
             if rw > 1 and rh > 1 and rx <= x < rx + rw and ry <= y < ry + rh:
-                found.append(hv)
-                return False
-            return True
+                try:
+                    found.append(self._candidate(hv))
+                except Exception:   # a window that vanished mid-scan: judge it by nothing but its handle
+                    found.append({"hwnd": hv})
+            return len(found) < 40
         u.EnumWindows(proto(cb), 0)             # top-level windows, front to back
-        return found[0] if found else 0
+        hwnd, self.last_skipped = choose_window(found)
+        if hwnd:
+            root = u.GetAncestor(wt.HWND(hwnd), 3)      # GA_ROOTOWNER: a game's popup -> the game window
+            if root and u.IsWindowVisible(root) and not u.IsIconic(root):
+                hwnd = int(root)
+        return hwnd
+
+    def _candidate(self, hv: int) -> dict:
+        ct, wt, u = self.ct, self.wt, self.u32
+        h = wt.HWND(hv)
+        cls = ct.create_unicode_buffer(256)
+        u.GetClassNameW(h, cls, 256)
+        alpha = None
+        key, a, flags = wt.DWORD(), ct.c_ubyte(), wt.DWORD()
+        if u.GetLayeredWindowAttributes(h, ct.byref(key), ct.byref(a), ct.byref(flags)) and flags.value & 2:
+            alpha = a.value                                 # LWA_ALPHA
+        return {"hwnd": hv, "exstyle": u.GetWindowLongW(h, -20) & 0xFFFFFFFF, "cls": cls.value,
+                "exe": self.process(hv).split(" pid ")[0], "alpha": alpha}
 
     def exists(self, hwnd: int) -> bool:
         return bool(hwnd) and bool(self.u32.IsWindow(self.wt.HWND(hwnd)))
@@ -182,6 +244,11 @@ def info(hwnd: int) -> WinInfo:
 
 def window_at(x: int, y: int) -> int:
     return backend().window_at(x, y)
+
+
+def last_skipped() -> list[str]:
+    """Overlays the last window_at() looked through (shown in the Choose windows dialog)."""
+    return list(getattr(backend(), "last_skipped", []) or [])
 
 
 def bind(name: str, hwnd: int) -> None:

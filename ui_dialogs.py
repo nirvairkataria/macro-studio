@@ -1807,6 +1807,9 @@ class WindowsDialog(QDialog):
             row.addWidget(sw)
         row.addStretch(1)
         v.addLayout(row)
+        self.skip_note = hint("")
+        self.skip_note.hide()
+        v.addWidget(self.skip_note)
         self.ask = QCheckBox("Ask me every time I press Play")
         self.ask.setChecked(bool(settings.get("ask_windows", True)))
         v.addWidget(self.ask)
@@ -1846,9 +1849,13 @@ class WindowsDialog(QDialog):
             except self.windows.WindowError as e:
                 QMessageBox.warning(self, "Choose windows", str(e))
                 return
+            skipped = self.windows.last_skipped()
             if not hwnd:
-                QMessageBox.warning(self, "Choose windows", "There is no window there.")
+                QMessageBox.warning(self, "Choose windows", "There is no program window there." + (
+                    "\n\nOnly overlays: " + ", ".join(skipped) if skipped else ""))
                 return
+            self.skip_note.setText("Looked through: " + ", ".join(skipped) if skipped else "")
+            self.skip_note.setVisible(bool(skipped))
             for other in self.names:
                 if other != name and self.windows.BOUND.get(other) == hwnd and self.windows.is_bound(other):
                     if QMessageBox.question(self, "Choose windows", f"That window is already {other}. Use it for "
