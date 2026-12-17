@@ -103,6 +103,21 @@ A macro can control several windows, even two copies of the same game with the s
 * Keep the windows side by side, not overlapping: searches read the screen, so a covered window can't be seen.
 * Code view: `FOCUS WINDOW "Storm"` and `Region: Window "Storm"`.
 
+### Moving a macro to another monitor
+
+**File → Copy for another monitor…** saves a copy of the macro for a different monitor. Choose the monitor it was
+made on and the one it should run on, from the lists or with *Click on screen…*. Clicking anywhere on a monitor
+uses that monitor's top-left corner, so you don't have to hit the exact corner pixel. Every fixed screen position
+moves by the distance between the two corners: clicks, moves, recorded paths, pixel checks, custom search and read
+areas, and *Monitor N* regions. Searches limited to a named window, offsets and *Click found image* already follow
+what they find, so they stay as they are. The copy is saved next to the original as `<name>_<x>x<y>.json` (for
+example `Farm_1920x0.json`) with its images, and the original is not changed.
+
+* If the monitors have different resolutions, *Also stretch positions* scales positions and areas to the new size.
+  Use it only when the game fills the screen the same way on both.
+* Untick *A click on screen means that monitor's top-left corner* to use the exact point you click instead, for
+  example the same corner of a game window in its old and new place.
+
 ### Find and replace
 
 **Ctrl+F** opens a find bar under the Code View (from the list view too), **Ctrl+H** adds Replace. Enter or F3

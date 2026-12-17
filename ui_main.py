@@ -14,7 +14,7 @@ from PySide6.QtCore import (QAbstractTableModel, QByteArray, QMimeData, QModelIn
 from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QGuiApplication, QKeySequence, QPainter, QPen,
                            QPixmap, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument,
                            QTextFormat)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDockWidget, QDoubleSpinBox, QFileDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QDockWidget, QDoubleSpinBox, QFileDialog,
                                QFrame, QHBoxLayout, QLineEdit, QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                                QPushButton, QSpinBox, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
                                QTableView, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QToolButton,
@@ -924,6 +924,8 @@ class MainWindow(QMainWindow):
         self.a_save = self._act("Save", self.save_macro, "Ctrl+S")
         self.a_saveas = self._act("Save As…", self.save_macro_as, "Ctrl+Shift+S")
         self.a_export = self._act("Export script (.txt)…", self.export_script)
+        self.a_monitor_copy = self._act("Copy for another monitor…", self.monitor_copy, tip=
+                                        "Save a copy with every screen position moved to another monitor")
         self.a_import_mr = self._act("Import Macro Recorder CSV…", self.import_macrorecorder, tip=
                                      "Open a macro exported from Macro Recorder with File » Export to CSV")
         self.a_quit = self._act("Exit", self.close)
@@ -1008,7 +1010,7 @@ class MainWindow(QMainWindow):
         self.recent_menu = fm.addMenu("Open recent")
         self.recent_menu.aboutToShow.connect(self._fill_recent)
         fm.addSeparator()
-        fm.addActions([self.a_save, self.a_saveas, self.a_export])
+        fm.addActions([self.a_save, self.a_saveas, self.a_monitor_copy, self.a_export])
         fm.addSeparator()
         fm.addAction(self.a_import_mr)
         fm.addSeparator()
@@ -1833,6 +1835,23 @@ class MainWindow(QMainWindow):
         self._update_title()
         self.log_message("ok", f"Saved {path} (images in {os.path.basename(self.macro.assets_dir)}/)")
         return True
+
+    def monitor_copy(self):
+        from ui_dialogs import MonitorCopyDialog
+        if self._is_code_tab():
+            self._parse_code()
+        if not self.macro.steps:
+            QMessageBox.information(self, "Copy for another monitor", "The macro is empty.")
+            return
+        d = MonitorCopyDialog(self.macro, self._macro_dir(), self)
+        if d.exec() != QDialog.Accepted or not d.created_path:
+            return
+        path = d.created_path
+        self.settings.add_recent(path)
+        self.log_message("ok", f"Saved a copy for the other monitor: {path} ({d.changed} steps moved)")
+        if QMessageBox.question(self, "Copy for another monitor",
+                                f"Created {os.path.basename(path)}.\n\nOpen it now?") == QMessageBox.Yes:
+            self.open_macro(path)
 
     def export_script(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export script", f"{self.macro.name}.txt", "Text (*.txt)")

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -322,6 +323,71 @@ class Macro:
 def mask_name_for(template: str) -> str:
     stem, _ = os.path.splitext(template)
     return f"{stem}_mask.png"
+
+
+# --------------------------------------------------------------------------- #
+#  Moving a macro to another monitor / screen position
+# --------------------------------------------------------------------------- #
+REGION_TYPES = IMAGE_TYPES | {T.IF_TEXT, T.FIND_TEXT, T.READ_TEXT}
+
+
+def shift_steps(steps: list[Step], src: tuple, dst: tuple, scale: tuple = (1.0, 1.0),
+                monitor_map: dict | None = None) -> tuple[list[Step], int]:
+    """Copy of `steps` with every fixed screen position moved from the `src` origin to the `dst` origin:
+    x' = dst.x + (x - src.x) * scale.x.  Covers mouse points and recorded paths, pixel checks and custom
+    search regions (their size is scaled too). "Monitor N" regions follow `monitor_map`. Window regions,
+    image offsets and found-image clicks are relative already and stay as they are.
+    Returns (new_steps, number of steps changed)."""
+    (fx, fy), (tx, ty) = src, dst
+    sx, sy = scale
+
+    def mx(x):
+        return int(math.floor(tx + (x - fx) * sx + 0.5))
+
+    def my(y):
+        return int(math.floor(ty + (y - fy) * sy + 0.5))
+
+    out, changed = [], 0
+    for s in steps:
+        n = copy.deepcopy(s)
+        p = n.params
+        before = json.dumps(p, sort_keys=True)
+        if n.type in (T.MOUSE, T.IF_PIXEL) and p.get("x") is not None and p.get("y") is not None:
+            p["x"], p["y"] = mx(p["x"]), my(p["y"])
+        if n.type == T.MOUSE and p.get("path"):
+            p["path"] = [[mx(pt[0]), my(pt[1])] + list(pt[2:]) for pt in p["path"]]
+        if n.type in REGION_TYPES:
+            mode = p.get("region_mode")
+            if mode == "region":
+                x, y, w, h = [int(v) for v in p.get("region", [0, 0, 0, 0])]
+                if w and h:
+                    p["region"] = [mx(x), my(y), max(1, int(math.floor(w * sx + 0.5))), max(1, int(math.floor(h * sy + 0.5)))]
+            elif mode == "monitor" and monitor_map:
+                p["monitor"] = monitor_map.get(int(p.get("monitor", 1)), p.get("monitor", 1))
+        if json.dumps(p, sort_keys=True) != before:
+            changed += 1
+        out.append(n)
+    return out, changed
+
+
+def screen_points(steps: list[Step]) -> list[tuple[int, int]]:
+    """Every fixed screen position used by the macro (to guess which monitor it was made on)."""
+    pts = []
+    for s in steps:
+        p = s.params
+        if s.type in (T.MOUSE, T.IF_PIXEL) and p.get("x") is not None and p.get("y") is not None:
+            pts.append((int(p["x"]), int(p["y"])))
+        if s.type in REGION_TYPES and p.get("region_mode") == "region":
+            x, y, w, h = [int(v) for v in p.get("region", [0, 0, 0, 0])]
+            if w and h:
+                pts.append((x + w // 2, y + h // 2))
+    return pts
+
+
+def monitor_copy_stem(stem: str, dst: tuple) -> str:
+    """'Farm' -> 'Farm_1920x0'. A copy of a copy replaces the old suffix instead of stacking them."""
+    stem = re.sub(r"_-?\d+x-?\d+$", "", stem)
+    return f"{stem}_{int(dst[0])}x{int(dst[1])}"
 
 
 # --------------------------------------------------------------------------- #

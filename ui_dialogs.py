@@ -1559,6 +1559,185 @@ def flash_window(name: str, idx: int = 0, ms: int = 2200):
     return ov
 
 
+class MonitorCopyDialog(QDialog):
+    """File > Copy for another monitor: save a copy of the macro with every fixed screen position moved from
+    one monitor (or point) to another. The new file is named <name>_<x>x<y>.json."""
+    def __init__(self, macro, folder: str, parent=None):
+        super().__init__(parent)
+        from models import screen_points
+        self.macro = macro
+        self.folder = folder
+        self.created_path = None
+        self.setWindowTitle("Copy for another monitor")
+        self.setMinimumWidth(640)
+        try:
+            self.mons = [dict(m) for m in vision.monitors()[1:]]
+        except Exception:
+            self.mons = []
+        v = QVBoxLayout(self)
+        v.addWidget(hint("Makes a copy of this macro for another monitor: every fixed screen position (clicks, "
+                         "moves, recorded paths, pixel checks, custom search / read areas) moves by the distance "
+                         "between the two top-left corners. Searches limited to a named window, offsets and "
+                         "<i>Click found image</i> need no change. The original macro is not changed."))
+        g = QGridLayout()
+        self.rows = {}
+        for r, (key, label) in enumerate((("src", "Made on"), ("dst", "Run on"))):
+            combo = QComboBox()
+            for i, m in enumerate(self.mons, 1):
+                combo.addItem(f"Monitor {i}:  {m['width']}×{m['height']}, top-left ({m['left']}, {m['top']})", i)
+            combo.addItem("Custom point", 0)
+            x, y = spin(COORD_MIN, COORD_MAX, 0), spin(COORD_MIN, COORD_MAX, 0)
+            x.setPrefix("X ")
+            y.setPrefix("Y ")
+            pick = QPushButton(tool_icon("pick", 18), " Click on screen…")
+            pick.setToolTip("Click anywhere on a monitor to use its top-left corner (or the exact point - see "
+                            "the option below)")
+            g.addWidget(QLabel(f"<b>{label}</b>"), r, 0)
+            g.addWidget(combo, r, 1)
+            g.addWidget(x, r, 2)
+            g.addWidget(y, r, 3)
+            g.addWidget(pick, r, 4)
+            self.rows[key] = (combo, x, y)
+            combo.currentIndexChanged.connect(lambda _=0, k=key: self._combo_changed(k))
+            x.valueChanged.connect(self._update)
+            y.valueChanged.connect(self._update)
+            pick.clicked.connect(lambda _=False, k=key: self._pick(k))
+        g.setColumnStretch(1, 1)
+        v.addLayout(g)
+        self.snap = QCheckBox("A click on screen means that monitor's top-left corner")
+        self.snap.setToolTip("Off: use the exact point you click, e.g. the same corner of a game window in its "
+                             "old and new position")
+        self.snap.setChecked(True)
+        v.addWidget(self.snap)
+        self.scale = QCheckBox()
+        self.scale.toggled.connect(self._update)
+        v.addWidget(self.scale)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        v.addWidget(self.summary)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok = bb.button(QDialogButtonBox.Ok)
+        self.ok.setText("Create copy")
+        self.ok.setObjectName("Primary")
+        bb.accepted.connect(self._create)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        # defaults: from = the monitor holding most of the macro's positions, to = the next monitor
+        votes = [0] * len(self.mons)
+        for px, py in screen_points(macro.steps):
+            i = self._monitor_at(px, py)
+            if i:
+                votes[i - 1] += 1
+        src = (votes.index(max(votes)) + 1) if self.mons and max(votes) else (1 if self.mons else 0)
+        dst = next((i for i in range(1, len(self.mons) + 1) if i != src), src)
+        self._set_row("src", src)
+        self._set_row("dst", dst)
+        self._update()
+
+    # ---- helpers ---------------------------------------------------------
+    def _monitor_at(self, x, y) -> int:
+        for i, m in enumerate(self.mons, 1):
+            if m["left"] <= x < m["left"] + m["width"] and m["top"] <= y < m["top"] + m["height"]:
+                return i
+        return 0
+
+    def _set_row(self, key, mon, point=None):
+        combo, x, y = self.rows[key]
+        combo.blockSignals(True)
+        combo.setCurrentIndex(max(0, combo.findData(mon)))
+        combo.blockSignals(False)
+        if mon:
+            m = self.mons[mon - 1]
+            point = (m["left"], m["top"])
+        if point is not None:
+            x.setValue(int(point[0]))
+            y.setValue(int(point[1]))
+        x.setEnabled(not mon)
+        y.setEnabled(not mon)
+        self._update()
+
+    def _combo_changed(self, key):
+        self._set_row(key, int(self.rows[key][0].currentData() or 0))
+
+    def _pick(self, key):
+        def got(res):
+            px, py = res["point"]
+            mon = self._monitor_at(px, py) if self.snap.isChecked() else 0
+            self._set_row(key, mon, None if mon else (px, py))
+        sess = SnipSession("point", self)
+        sess.finished.connect(lambda res: got(res) if res else None)
+        sess.start()
+        self._sess = sess
+
+    def point(self, key):
+        _, x, y = self.rows[key]
+        return x.value(), y.value()
+
+    def _scale_info(self):
+        a, b = int(self.rows["src"][0].currentData() or 0), int(self.rows["dst"][0].currentData() or 0)
+        if a and b:
+            ma, mb = self.mons[a - 1], self.mons[b - 1]
+            if (ma["width"], ma["height"]) != (mb["width"], mb["height"]):
+                return ma, mb
+        return None
+
+    def plan(self):
+        """(new steps, changed count, scale, monitor map, new file path)."""
+        from models import monitor_copy_stem, shift_steps
+        src, dst = self.point("src"), self.point("dst")
+        info = self._scale_info()
+        scale = (1.0, 1.0)
+        if info and self.scale.isChecked():
+            ma, mb = info
+            scale = (mb["width"] / ma["width"], mb["height"] / ma["height"])
+        a, b = int(self.rows["src"][0].currentData() or 0), int(self.rows["dst"][0].currentData() or 0)
+        mmap = {a: b} if a and b else None
+        steps, changed = shift_steps(self.macro.steps, src, dst, scale, mmap)
+        stem = monitor_copy_stem(self.macro.name or "macro", dst)
+        return steps, changed, scale, mmap, os.path.join(self.folder, stem + ".json")
+
+    def _update(self):
+        if not hasattr(self, "summary"):
+            return
+        info = self._scale_info()
+        self.scale.setEnabled(bool(info))
+        if info:
+            ma, mb = info
+            self.scale.setText(f"Also stretch positions to the other screen size ({ma['width']}×{ma['height']} → "
+                               f"{mb['width']}×{mb['height']}) - only if the game fills the screen the same way")
+        else:
+            self.scale.setText("Also stretch positions to the other screen size (both monitors are the same size)")
+            self.scale.setChecked(False)
+        steps, changed, scale, _, path = self.plan()
+        (sx, sy), (dx, dy) = self.point("src"), self.point("dst")
+        same = (sx, sy) == (dx, dy) and scale == (1.0, 1.0)
+        msg = (f"Moves everything by <b>{dx - sx:+d}, {dy - sy:+d}</b>"
+               + (f", stretched ×{scale[0]:.3g} / ×{scale[1]:.3g}" if scale != (1.0, 1.0) else "")
+               + f" · <b>{changed}</b> step{'s' if changed != 1 else ''} change<br>New file: <b>"
+               + os.path.basename(path) + "</b>" + (" (exists - will be replaced)" if os.path.exists(path) else "")
+               + "<br><span style='color:#9aa4b2'>in " + self.folder + "</span>")
+        if same:
+            msg = "Choose a different monitor (or point) to run on."
+        self.summary.setText(msg)
+        self.ok.setEnabled(not same)
+
+    def _create(self):
+        from models import Macro
+        steps, changed, _, _, path = self.plan()
+        if os.path.exists(path) and QMessageBox.question(
+                self, "Replace file", f"{os.path.basename(path)} already exists. Replace it?") != QMessageBox.Yes:
+            return
+        try:
+            m = Macro(name=self.macro.name, steps=steps, assets_dir=self.macro.assets_dir)
+            m.save(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Copy failed", str(e))
+            return
+        self.created_path = path
+        self.changed = changed
+        self.accept()
+
+
 class WindowsDialog(QDialog):
     """Choose which real window each window name of the macro means (e.g. Storm = left game window).
 
