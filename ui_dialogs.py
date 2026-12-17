@@ -2289,3 +2289,48 @@ class SettingsDialog(QDialog):
                  tesseract_cmd=self.tess.text().strip())
         self.settings.save()
         self.accept()
+
+
+class CountdownDialog(QDialog):
+    """'Shutting down in 30 s' after playback ends - Cancel keeps the computer as it is."""
+
+    def __init__(self, doing: str, seconds: int, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Playback finished")
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self.doing, self.left = doing, int(seconds)
+        v = QVBoxLayout(self)
+        self.msg = QLabel()
+        f = self.msg.font()
+        f.setPointSize(f.pointSize() + 3)
+        f.setBold(True)
+        self.msg.setFont(f)
+        v.addWidget(self.msg)
+        hint = QLabel("The macro has finished. Press Cancel to stay as you are.")
+        hint.setObjectName("Hint")
+        v.addWidget(hint)
+        h = QHBoxLayout()
+        h.addStretch(1)
+        self.b_now = QPushButton("Do it now")
+        self.b_now.clicked.connect(self.accept)
+        self.b_cancel = QPushButton("Cancel")
+        self.b_cancel.clicked.connect(self.reject)
+        self.b_cancel.setDefault(True)
+        h.addWidget(self.b_now)
+        h.addWidget(self.b_cancel)
+        v.addLayout(h)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(1000)
+        self._show()
+
+    def _show(self):
+        self.msg.setText(f"{self.doing} in {self.left} s")
+
+    def _tick(self):
+        self.left -= 1
+        if self.left <= 0:
+            self.timer.stop()
+            self.accept()
+        else:
+            self._show()

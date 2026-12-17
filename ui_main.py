@@ -11,15 +11,16 @@ import time
 
 from PySide6.QtCore import (QAbstractTableModel, QByteArray, QMimeData, QModelIndex, QRect, QSize, Qt, QThread,
                             QTimer, Signal)
-from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QGuiApplication, QKeySequence, QPainter, QPen,
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontDatabase, QGuiApplication, QKeySequence, QPainter, QPen,
                            QPixmap, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument,
                            QTextFormat)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QDockWidget, QDoubleSpinBox, QFileDialog,
                                QFrame, QHBoxLayout, QLineEdit, QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-                               QPushButton, QSpinBox, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+                               QPushButton, QSizePolicy, QSpinBox, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
                                QTableView, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QToolButton,
                                QVBoxLayout, QWidget)
 
+import power
 import updater
 import vision
 from dsl import DSL_HELP, describe, parse_script, step_to_line, to_script
@@ -31,7 +32,7 @@ from recorder import Recorder
 from settings import HOTKEY_LABELS, Settings
 from snipper import ScreenMapper, exclude_from_capture, flash_match
 from theme import ACCENT, BORDER, GREEN, MUTED, RED, YELLOW, step_icon, tool_icon
-from ui_dialogs import AutoFindDialog, SettingsDialog, StepDialog, WindowsDialog
+from ui_dialogs import AutoFindDialog, CountdownDialog, SettingsDialog, StepDialog, WindowsDialog
 
 MIME = "application/x-macrostudio-rows"
 CLIP_MIME = "application/x-macrostudio-steps"
@@ -822,6 +823,9 @@ class MainWindow(QMainWindow):
         self._code_edit_started = False
         self._last_flash = 0.0
         self._was_minimized = False
+        self.after_action = "none"         # what to do when playback ends (not saved: starts as 'Do nothing')
+        self.after_on_stop = False         # ...also after Stop / an error
+        self._full_run = False
 
         self.setWindowTitle(APP_NAME)
         self.resize(1280, 820)
@@ -1094,6 +1098,71 @@ class MainWindow(QMainWindow):
         b.setAutoRaise(True)
         return b
 
+    def _build_options_menu(self) -> QMenu:
+        m = QMenu(self)
+        head = m.addAction("When playback ends:")
+        head.setEnabled(False)
+        self._after_group = QActionGroup(self)
+        self._after_group.setExclusive(True)
+        self._after_actions = {}
+        for key, text, _ in power.ACTIONS:
+            a = QAction(text, self, checkable=True)
+            a.setChecked(key == self.after_action)
+            a.triggered.connect(lambda _=False, k=key: self.set_after_action(k))
+            self._after_group.addAction(a)
+            self._after_actions[key] = a
+            m.addAction(a)
+            if key == "none":
+                m.addSeparator()
+        m.addSeparator()
+        self.a_after_stop = QAction("Also after Stop or an error", self, checkable=True)
+        self.a_after_stop.setToolTip("Off: only when the macro runs to the end")
+        self.a_after_stop.toggled.connect(lambda on: setattr(self, "after_on_stop", bool(on)))
+        m.addAction(self.a_after_stop)
+        m.setToolTipsVisible(True)
+        return m
+
+    def set_after_action(self, key: str):
+        self.after_action = key if key in power.LABEL else "none"
+        a = self._after_actions.get(self.after_action)
+        if a and not a.isChecked():
+            a.setChecked(True)
+        self._sync_options_button()
+        if self.after_action != "none":
+            self.log_message("info", f"When playback ends: {power.LABEL[self.after_action]} "
+                                     f"(after a {power.COUNTDOWN_S} s countdown you can cancel)")
+
+    def _sync_options_button(self):
+        on = self.after_action != "none"
+        self.b_options.setText(f"Then: {power.LABEL[self.after_action]}" if on else "Options")
+        self.b_options.setIcon(tool_icon("settings", 16))
+        self.b_options.setStyleSheet(f"QToolButton {{ color: {YELLOW}; font-weight: bold; }}" if on else "")
+        self.b_options.setToolTip("Playback options: what to do when playback ends"
+                                  + (f"\nNow: {power.LABEL[self.after_action]}" if on else ""))
+
+    def _after_playback(self, action: str):
+        name = power.LABEL[action]
+        self.log_message("info", f"When playback ends: {name} in {power.COUNTDOWN_S} s (Cancel to stay)")
+        self.hotkeys.suspended = True
+        try:
+            dlg = CountdownDialog(power.DOING[action], power.COUNTDOWN_S, self)
+            dlg.raise_()
+            dlg.activateWindow()
+            go = dlg.exec()
+        finally:
+            self.hotkeys.suspended = False
+        if not go:
+            self.log_message("warn", f"{name} cancelled")
+            return
+        self.log_message("info", f"{name} now")
+        if action == "close":
+            self.close()
+            return
+        try:
+            power.perform(action)
+        except power.PowerError as e:
+            self.log_message("error", f"{name} failed: {e}")
+
     def _group(self, label, widgets) -> QWidget:
         g = QWidget()
         v = QVBoxLayout(g)
@@ -1166,6 +1235,15 @@ class MainWindow(QMainWindow):
             row.addWidget(ll)
             row.addWidget(w)
             sv.addLayout(row)
+        self.b_options = QToolButton()
+        self.b_options.setObjectName("Small")
+        self.b_options.setPopupMode(QToolButton.InstantPopup)
+        self.b_options.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.b_options.setIconSize(QSize(14, 14))
+        self.b_options.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.b_options.setMenu(self._build_options_menu())
+        sv.addWidget(self.b_options)
+        self._sync_options_button()
 
         h.addWidget(self._group("Playback", [self.b_play, self.b_record, self.b_pause, self.b_step, self.b_stop,
                                              speed_w]))
@@ -1917,6 +1995,7 @@ class MainWindow(QMainWindow):
         eng.state_changed.connect(self._on_engine_state)
         eng.finished_run.connect(self._on_finished)
         self.engine = eng
+        self._full_run = test_index is None and not step_mode
         self._set_state("stepping" if step_mode else "playing")
         self.log_message("info", "▶ " + ("Testing step" if test_index is not None else
                                          f"Playing from line {start + 1}") +
@@ -2053,6 +2132,9 @@ class MainWindow(QMainWindow):
             self._was_minimized = False
             self.showNormal()
             self.activateWindow()
+        full, self._full_run = self._full_run, False
+        if full and self.after_action != "none" and (reason == "Finished" or self.after_on_stop):
+            QTimer.singleShot(0, lambda a=self.after_action: self._after_playback(a))
 
     # ------------------------------------------------------------ recording
     def toggle_record(self):

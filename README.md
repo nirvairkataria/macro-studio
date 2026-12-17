@@ -73,6 +73,7 @@ Alternatively, run `pip install easyocr`, which is a large download.
 |---|---|
 | **Record** (F9) | Minimizes the window and records clicks, double clicks, drags, the wheel and keys (with hold time). Pauses become `Wait` steps. Press F9 again, or click *Stop* on the floating badge. The ▾ arrow next to *Record* chooses what is recorded: mouse clicks, mouse movement, the wheel, the keyboard and pause waits, each on or off, plus presets such as *Clicks only* and *Keys only*. |
 | **Play** (F10) | Plays the macro. Use the ▾ menu to play from the selected line. *Speed* scales all waits; *Repeat* replays the whole macro (0 = forever). |
+| **Options** (under Speed and Repeat) | *When playback ends:* do nothing, close Macro Studio, lock the computer, log off, sleep, hibernate, shut down or restart. A 30-second countdown with *Cancel* and *Do it now* appears first. The button turns yellow and names the choice, for example *Then: Shut down*. By default it only happens when the macro runs to the end. Tick *Also after Stop or an error* to include those too. The choice resets to *Do nothing* each time Macro Studio starts. |
 | **Pause** (F11) / **Step** (F8) | Pause or resume, or run one line at a time. |
 | **Stop** (F12) | Global emergency stop, even while a game has focus. Held keys and buttons are released. |
 | Add Action buttons | Insert any step after the selected line. With several lines selected, *If…* and *Repeat* wrap them. |
