@@ -103,6 +103,10 @@ A macro can control several windows, even two copies of the same game with the s
 * Keep the windows side by side, not overlapping: searches read the screen, so a covered window can't be seen.
 * Code view: `FOCUS WINDOW "Storm"` and `Region: Window "Storm"`.
 
+While a Mouse or *If pixel color* step is open for editing, a small **red crosshair** sits on screen exactly
+where it will click or look. It follows the X / Y boxes as you change them and disappears when you close the
+dialog or tick *Current mouse position*.
+
 ### Moving a macro to another monitor
 
 **File → Copy for another monitor…** saves a copy of the macro for a different monitor. Choose the monitor it was

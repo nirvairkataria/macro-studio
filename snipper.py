@@ -553,6 +553,63 @@ class SnipSession(QObject):
 # --------------------------------------------------------------------------- #
 #  Highlight overlay (Test Match / playback)
 # --------------------------------------------------------------------------- #
+class PointMarker(QWidget):
+    """Small red crosshair that sits on screen over a physical point (the click position of the step being
+    edited). Click-through, never takes focus; hidden automatically while the app grabs the screen."""
+    R = 20
+
+    def __init__(self, color="#ff3b3b"):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                         | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.color = QColor(color)
+        self.point = None
+        n = 2 * self.R + 1
+        self.resize(n, n)
+        # cut the window to the crosshair's own pixels: nothing else shows even without a compositor
+        pm = QPixmap(n, n)
+        pm.fill(Qt.transparent)
+        self._paint(QPainter(pm))
+        self.setMask(pm.mask())
+        try:
+            self._mapper = ScreenMapper()
+        except Exception:
+            self._mapper = None
+
+    def place(self, x, y):
+        """Centre the crosshair on physical pixel (x, y) and show it."""
+        self.point = (int(x), int(y))
+        if self._mapper is not None:
+            g = self._mapper.physical_to_global(x + 0.5, y + 0.5)
+        else:
+            g = QPointF(x + 0.5, y + 0.5)
+        r = self.R
+        self.setGeometry(QRect(int(g.x()) - r, int(g.y()) - r, 2 * r + 1, 2 * r + 1))
+        self.show()
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, _e):
+        self._paint(QPainter(self))
+
+    def _paint(self, p: QPainter):
+        p.setRenderHint(QPainter.Antialiasing)
+        c = self.R + 0.5
+        gap, arm = 4, self.R - 2
+        for col, wdt in ((QColor(0, 0, 0, 170), 4), (self.color, 2)):     # dark outline, then red
+            pen = QPen(col, wdt)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):   # four arms, open centre so the pixel stays visible
+                p.drawLine(QPointF(c + dx * gap, c + dy * gap), QPointF(c + dx * arm, c + dy * arm))
+            p.drawEllipse(QPointF(c, c), 9, 9)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self.color)
+        p.drawEllipse(QPointF(c, c), 1.3, 1.3)
+        p.end()
+
+
 class HighlightOverlay(QWidget):
     _alive: list = []
 

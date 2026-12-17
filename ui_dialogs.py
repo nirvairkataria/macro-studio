@@ -24,7 +24,7 @@ from hotkeys import COMMON_KEYS, normalize_key
 from models import (COMPARE_OPS, FIND_THEN, IF_TYPES, SHAPE_NAMES, STEP_INFO, Step, T, fmt_ms,
                     mask_name_for)
 from settings import HOTKEY_LABELS
-from snipper import HighlightOverlay, SnipSession, bgr_to_qimage, flash_match, hidden_windows, template_preview
+from snipper import HighlightOverlay, PointMarker, SnipSession, bgr_to_qimage, flash_match, hidden_windows, template_preview
 from theme import shape_icon, step_icon, tool_icon
 
 COORD_MIN, COORD_MAX = -32768, 32767
@@ -224,6 +224,9 @@ class PointRow(QWidget):
         h.addWidget(self.y)
         h.addWidget(b)
         h.addStretch(1)
+        self.marker = None            # red crosshair on screen at the chosen point while the editor is open
+        self.x.valueChanged.connect(self._sync_marker)
+        self.y.valueChanged.connect(self._sync_marker)
         self._toggle()
         self.btn = b
 
@@ -231,6 +234,28 @@ class PointRow(QWidget):
         on = not (self.cur and self.cur.isChecked())
         self.x.setEnabled(on)
         self.y.setEnabled(on)
+        self._sync_marker()
+
+    def _sync_marker(self, *_):
+        show = self.isVisible() and not (self.cur and self.cur.isChecked())
+        if not show:
+            if self.marker is not None:
+                self.marker.hide()
+            return
+        if self.marker is None:
+            self.marker = PointMarker()
+        self.marker.place(self.x.value(), self.y.value())
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, self._sync_marker)
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        if self.marker is not None:
+            self.marker.close()
+            self.marker.deleteLater()
+            self.marker = None
 
     def value(self):
         if self.cur and self.cur.isChecked():
