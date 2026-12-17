@@ -644,7 +644,7 @@ class PointMarker(QWidget):
 class HighlightOverlay(QWidget):
     _alive: list = []
 
-    def __init__(self, rect_phys, shape="rect", text="", color="#39ff88", duration_ms=1600):
+    def __init__(self, rect_phys, shape="rect", text="", color="#39ff88", duration_ms=1600, inside=False):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
                          | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -654,6 +654,7 @@ class HighlightOverlay(QWidget):
         self.text = text
         self.color = QColor(color)
         self.pad = 14
+        self.inside = inside      # glow + label just inside the rect (a region can fill a whole screen)
         self._mapper = ScreenMapper()
         self._place(rect_phys)
         self._t0 = time.perf_counter()
@@ -667,10 +668,10 @@ class HighlightOverlay(QWidget):
         x, y, w, h = rect_phys
         tl = self._mapper.physical_to_global(x, y)
         br = self._mapper.physical_to_global(x + w, y + h)
-        gap = 4   # draw the glow just OUTSIDE the matched area
+        gap = -6 if self.inside else 4   # draw the glow just OUTSIDE the matched area (or inside a region)
         self.box = QRectF(self.pad - gap, self.pad - gap, max(4.0, br.x() - tl.x()) + 2 * gap,
                           max(4.0, br.y() - tl.y()) + 2 * gap)
-        label_h = 26 if self.text else 0
+        label_h = 26 if self.text and not self.inside else 0
         self.setGeometry(QRect(int(tl.x()) - self.pad, int(tl.y()) - self.pad,
                                int(self.box.width()) + 2 * self.pad + 260,
                                int(self.box.height()) + 2 * self.pad + label_h))
@@ -743,7 +744,10 @@ class HighlightOverlay(QWidget):
             p.setFont(f)
             fm = p.fontMetrics()
             w = fm.horizontalAdvance(self.text) + 14
-            box = QRectF(r.left(), r.bottom() + 6, w, fm.height() + 6)
+            if self.inside:
+                box = QRectF(r.left() + 8, r.top() + 8, w, fm.height() + 6)
+            else:
+                box = QRectF(r.left(), r.bottom() + 6, w, fm.height() + 6)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(15, 20, 28, int(225 * fade)))
             p.drawRoundedRect(box, 5, 5)

@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
                                QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QRadioButton, QSlider, QSpinBox, QTableWidget,
-                               QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget)
+                               QTableWidgetItem, QTabWidget, QToolButton, QToolTip, QVBoxLayout, QWidget)
 
 import vision
 from hotkeys import COMMON_KEYS, normalize_key
@@ -723,6 +723,9 @@ class RegionBox(QGroupBox):
             s.setPrefix(pre)
         draw = QPushButton(shape_icon("region"), " Draw on screen")
         draw.clicked.connect(self._draw)
+        self.view_btn = QPushButton(tool_icon("view", 18), " View region")
+        self.view_btn.setToolTip("Outline on screen the area this step will search, for a few seconds")
+        self.view_btn.clicked.connect(self._view)
         mode = p.get("region_mode", "desktop")
         {"desktop": self.r_desk, "monitor": self.r_mon, "region": self.r_reg,
          "window": self.r_win}.get(mode, self.r_desk).setChecked(True)
@@ -735,7 +738,8 @@ class RegionBox(QGroupBox):
         g.addWidget(self.rw, 2, 3)
         g.addWidget(self.rh, 2, 4)
         g.addWidget(draw, 3, 1, 1, 2)
-        g.addWidget(hint(tip or "A smaller region = much faster searches."), 3, 3, 1, 2)
+        g.addWidget(self.view_btn, 3, 3, 1, 2)
+        g.addWidget(hint(tip or "A smaller region = much faster searches."), 5, 1, 1, 4)
         g.addWidget(self.r_win, 4, 0)
         g.addWidget(self.win, 4, 1, 1, 4)
         for r in (self.r_desk, self.r_mon, self.r_reg, self.r_win):
@@ -759,6 +763,31 @@ class RegionBox(QGroupBox):
             if self.on_drawn:
                 QTimer.singleShot(150, self.on_drawn)
         self.editor.pick_point(got, mode="region")
+
+    def _view(self):
+        """Outline the area the step would search right now (same resolution the playback uses)."""
+        p = {}
+        self.apply(p)
+        try:
+            x, y, w, h = vision.resolve_region(p)
+        except Exception as e:      # window not chosen yet, minimized, zero-size region ...
+            QToolTip.showText(self.view_btn.mapToGlobal(self.view_btn.rect().bottomLeft()), str(e), self.view_btn)
+            return
+        if w <= 0 or h <= 0:
+            QToolTip.showText(self.view_btn.mapToGlobal(self.view_btn.rect().bottomLeft()),
+                              "The region is off every screen", self.view_btn)
+            return
+        name = {"window": f"Window \"{p['region_window']}\"", "monitor": f"Monitor {p['monitor']}",
+                "desktop": "Whole desktop"}.get(p["region_mode"], "Region")
+        old = getattr(self, "_view_ov", None)
+        if old is not None:
+            try:
+                old.close()
+            except RuntimeError:
+                pass
+        self._view_ov = HighlightOverlay((x, y, w, h), "rect", f"{name}  {w}×{h} at ({x}, {y})",
+                                         "#4aa3ff", 3000, inside=True)
+        self._view_ov.show()
 
     def apply(self, p: dict):
         p["region_mode"] = ("monitor" if self.r_mon.isChecked() else "region" if self.r_reg.isChecked() else

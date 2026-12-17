@@ -174,7 +174,8 @@ are never overwritten.
     accepts the image seen at an angle.
   * Every mode goes through the same detail check, so the looser search does not mean more false clicks.
 * **Search region**: the whole desktop, one monitor, or a rectangle drawn on screen. A smaller region is much
-  faster.
+  faster. **View region** outlines on screen, for 3 s, exactly the area the step will search (for *Window*, the
+  window chosen at the last Play).
 * **Test Match**: scans the screen right away, then draws a glowing box around the best hit with its confidence
   and scale.
 * **Auto-Find…** (in the image step editor, or right-click an image step → *Auto-Find on screen*): checks whether

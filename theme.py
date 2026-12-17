@@ -172,7 +172,7 @@ def tool_icon(kind: str, size: int = 34) -> QIcon:
             "edit": ("✎", "#c0c8d2"), "delete": ("✕", RED), "up": ("▲", "#c0c8d2"), "down": ("▼", "#c0c8d2"),
             "settings": ("⚙", "#c0c8d2"), "capture": ("⛶", ACCENT), "folder": ("📂", YELLOW),
             "test": ("◎", GREEN), "pick": ("⌖", ACCENT), "region": ("⬚", ACCENT), "code": ("</>", ACCENT),
-            "list": ("☰", ACCENT), "dup": ("⧉", "#c0c8d2"), "toggle": ("⊘", "#c0c8d2"),
+            "list": ("☰", ACCENT), "dup": ("⧉", "#c0c8d2"), "toggle": ("⊘", "#c0c8d2"), "view": ("👁", ACCENT),
         }.get(kind, ("?", TEXT))
         f = QFont("Segoe UI Symbol", int(s * 0.5) if len(glyph) == 1 else int(s * 0.32))
         f.setBold(len(glyph) > 1)
