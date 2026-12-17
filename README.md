@@ -233,6 +233,12 @@ must agree. If they don't (an animation, a damage number flying over it), it loo
 it still can't tell, `$found` is 0 and the variable keeps its previous value. It never guesses, so check `$found`
 before acting on the number. *Read text* stores the words instead (also in `$ocr_text`).
 
+Double-click a Read number step to see what it is tracking. The editor shows the area and the value read **live**,
+about once a second, plus every *If variable* check in the macro that uses it, worked out with that value, for
+example `L20 IF $storm_hp < $storm_potion_at` → `3512 < 4000 → YES (then: Storm HP 3512 - potion)`. Untick
+*Live* to stop, or press *Read now* to read once and note it in the log. Macro Studio's own windows are kept out
+of the picture. The preview shows the screen as it is, so bring the game to the front if another window covers it.
+
 Keep the Macro Studio window **off the part of the screen being searched**: put it on a second monitor, or turn
 on *Settings → Playback → Minimize window while playing*. Otherwise the window can hide the target.
 

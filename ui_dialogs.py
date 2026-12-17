@@ -13,7 +13,7 @@ import threading
 
 from PySide6.QtCore import QRegularExpression, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPixmap, QRegularExpressionValidator
-from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
                                QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QRadioButton, QSlider, QSpinBox, QTableWidget,
@@ -24,7 +24,8 @@ from hotkeys import COMMON_KEYS, normalize_key
 from models import (COMPARE_OPS, FIND_THEN, IF_TYPES, SHAPE_NAMES, STEP_INFO, Step, T, fmt_ms,
                     mask_name_for)
 from settings import HOTKEY_LABELS
-from snipper import HighlightOverlay, PointMarker, SnipSession, bgr_to_qimage, flash_match, hidden_windows, template_preview
+from snipper import (HighlightOverlay, PointMarker, SnipSession, bgr_to_qimage, exclude_from_capture, flash_match,
+                     hidden_windows, template_preview)
 from theme import shape_icon, step_icon, tool_icon
 
 COORD_MIN, COORD_MAX = -32768, 32767
@@ -1883,6 +1884,11 @@ class WindowsDialog(QDialog):
         self.accept()
 
 
+def html_escape(t) -> str:
+    import html
+    return html.escape(str(t))
+
+
 class ReadTextEditor(Editor):
     """READ NUMBER / READ TEXT: OCR a small area into a variable (e.g. the HP number on a health globe)."""
     def __init__(self, step, ctx, parent=None):
@@ -1914,52 +1920,198 @@ class ReadTextEditor(Editor):
         self.region = RegionBox(self, p, "Area to read", on_drawn=self._test,
                                 tip="Just the number, a few pixels of margin.")
         root.addWidget(self.region)
+        # ---- live preview: what this step reads right now, and what the IF checks that use it would do
+        live = QGroupBox("Preview - what it reads right now")
+        lv = QVBoxLayout(live)
         trow = QHBoxLayout()
-        tb = QPushButton(tool_icon("test", 18), "  Test")
-        tb.setObjectName("Primary")
-        tb.setToolTip("Read the area now")
+        self.live = QCheckBox("Live (every second)")
+        self.live.setChecked(True)
+        self.live.setToolTip("Keep reading the area while this window is open")
+        self.live.toggled.connect(lambda on: self._schedule(0) if on else self._timer.stop())
+        tb = QPushButton(tool_icon("test", 18), "  Read now")
+        tb.setToolTip("Read the area once now (also noted in the log)")
         tb.clicked.connect(self._test)
+        trow.addWidget(self.live)
+        trow.addStretch(1)
+        trow.addWidget(tb)
+        lv.addLayout(trow)
+        prow = QHBoxLayout()
         self.preview = QLabel()
         self.preview.setMinimumSize(10, 10)
+        self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setStyleSheet("background:#0d1015; border:1px solid #2c333f; border-radius:4px;")
-        self.preview.hide()
-        self.result = QLabel("")
+        self.preview.setMinimumSize(120, 72)          # room for the picture from the start (no jump when it comes)
+        self.result = QLabel("Reading…")
         self.result.setWordWrap(True)
-        trow.addWidget(tb)
-        trow.addWidget(self.preview)
-        trow.addWidget(self.result, 1)
-        root.addLayout(trow)
+        prow.addWidget(self.preview)
+        prow.addWidget(self.result, 1)
+        lv.addLayout(prow)
+        self.uses = QLabel("")
+        self.uses.setTextFormat(Qt.RichText)            # one check per line (no wrapping: keeps its height right)
+        lv.addWidget(self.uses)
+        lv.addWidget(hint("Shows the screen as it is now. When the macro runs, a Focus window step before this "
+                          "one brings the game to the front first."))
+        root.addWidget(live)
         root.addStretch(1)
+        # filled in now (not after the first read) so the window opens tall enough for every check
+        self.uses.setText(self._uses_text(str(p.get("var", "value")).lstrip("$"), None, pending=True))
+        self.uses.setVisible(bool(self.uses.text()))
+        self._busy = False
+        self._open = False
+        self._log_next = False
+        self._excluded = []
+        self._done.connect(self._show_result)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(lambda: self._read(log=False))
+
+    _done = Signal(object, object, object)       # params, image, ReadResult or Exception (from the reader thread)
+
+    # ---- live reading ------------------------------------------------------------
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not self._open:
+            self._open = True
+            # keep Macro Studio's own windows out of the picture (no flicker; Windows 10 2004+)
+            for w in QApplication.topLevelWidgets():
+                if w.isVisible() and exclude_from_capture(w, True):
+                    self._excluded.append(w)
+            self._schedule(150)
+
+    def hideEvent(self, e):
+        self._open = False
+        self._timer.stop()
+        for w in self._excluded:
+            try:
+                exclude_from_capture(w, False)
+            except RuntimeError:
+                pass
+        self._excluded = []
+        super().hideEvent(e)
+
+    def _schedule(self, ms):
+        if self._open and self.live.isChecked() and not self._busy:
+            self._timer.start(ms)
 
     def _test(self):
-        p = self.params()
+        self._read(log=True)
+
+    def _read(self, log: bool):
+        if self._busy:
+            return
+        p = copy.deepcopy(self.params())
         if p.get("region_mode") == "region" and not all(p["region"][2:]):
-            self.result.setText("Draw the area first.")
+            self._set_result("Draw the area first.", "#ffb347")
+            self._schedule(1000)
             return
         st = self.ctx["settings"]
         try:
-            with hidden_windows():
+            if self._excluded or not log:
                 img = vision.grab(vision.resolve_region(p))
-            res = vision.read_value(p, st.get("ocr_engine", "auto"), st.get("tesseract_cmd", ""), screenshot=img)
-            h, w = img.shape[:2]
-            f = min(4.0, 160 / max(w, 1), 48 / max(h, 1))
-            pm = QPixmap.fromImage(bgr_to_qimage(img)).scaled(max(1, int(w * f)), max(1, int(h * f)),
-                                                             Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self.preview.setPixmap(pm)
-            self.preview.show()
-            var = p.get("var", "value")
-            text = f"${var} = {res.value}" if res.ok else "Could not read it - $found would be 0"
-            text += f"\n{res.summary()}"
-            if not res.ok and p.get("numbers", True):
-                text += "\nReadings: " + res.raw
-            self.result.setText(text)
-            self.result.setStyleSheet(f"color: {'#3ddc84' if res.ok else '#ffb347'}; font-weight:600")
+            else:
+                with hidden_windows():
+                    img = vision.grab(vision.resolve_region(p))
+        except Exception as e:  # noqa: BLE001
+            self._set_result(f"Error: {e}", "#ff5c5c")
+            self._schedule(1500)
+            return
+        self._busy = True
+        self._log_next = log
+        eng, cmd = st.get("ocr_engine", "auto"), st.get("tesseract_cmd", "")
+
+        def work():
+            try:
+                res = vision.read_value(p, eng, cmd, screenshot=img)
+            except Exception as e:  # noqa: BLE001
+                res = e
+            try:
+                self._done.emit(p, img, res)
+            except RuntimeError:        # the dialog was closed meanwhile
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _set_result(self, text, color):
+        self.result.setText(text)
+        self.result.setStyleSheet(f"color:{color}; font-weight:600")
+
+    def _show_result(self, p, img, res):
+        self._busy = False
+        if isinstance(res, Exception):
+            self._set_result(f"Error: {res}", "#ff5c5c")
+            self.uses.setText("")
+            self._schedule(1500)
+            return
+        h, w = img.shape[:2]
+        f = min(6.0, 260 / max(w, 1), 70 / max(h, 1))
+        pm = QPixmap.fromImage(bgr_to_qimage(img)).scaled(max(1, int(w * f)), max(1, int(h * f)),
+                                                         Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.preview.setPixmap(pm)
+        self.preview.show()
+        var = p.get("var", "value")
+        text = (f"${var} = {res.value}" if res.ok
+                else "Could not read it - $found would be 0 (the macro keeps the last value)")
+        text += f"\n{res.summary()}"
+        if not res.ok and p.get("numbers", True):
+            text += "\nReadings: " + res.raw
+        self._set_result(text, "#3ddc84" if res.ok else "#ffb347")
+        self.uses.setText(self._uses_text(var, res.value if res.ok else None))
+        self.uses.setVisible(bool(self.uses.text()))
+        win = self.window()                           # grow the window if this reading needs more room
+        need = win.sizeHint().height()
+        if win.isVisible() and need > win.height():
+            avail = win.screen().availableGeometry().height() if win.screen() else need
+            win.resize(win.width(), min(need, avail - 40))
+        if self._log_next:
             main = self.ctx.get("main")
             if main is not None:
                 main.log_message("match" if res.ok else "warn", f"Test read ${var}: {res.summary()}")
-        except Exception as e:
-            self.result.setText(f"Error: {e}")
-            self.result.setStyleSheet("color:#ff5c5c")
+        self._schedule(1000)
+
+    def _uses_text(self, var: str, value, pending=False) -> str:
+        """The IF checks in the macro that use this variable, worked out with the value read now."""
+        from engine import compare, evaluate, interpolate
+        macro = self.ctx.get("macro")
+        steps = list(getattr(macro, "steps", []) or [])
+        known = {}
+        for s in steps:                     # SET steps with fixed values, e.g. $storm_potion_at = 4000
+            if s.type == T.SET_VAR and s.enabled:
+                try:
+                    v = evaluate(s.params.get("expr", ""), known)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        known[str(s.params.get("name", ""))] = v
+                except Exception:  # noqa: BLE001 - depends on run-time values
+                    pass
+        rows = []
+        for i, s in enumerate(steps):
+            if s.type != T.IF_VAR or not s.enabled or str(s.params.get("name", "")) != var:
+                continue
+            op, rhs = s.params.get("op", "=="), str(s.params.get("value", ""))
+            cond = f"L{i + 1}&nbsp; IF ${var} {html_escape(op)} {html_escape(rhs)}"
+            try:
+                right = evaluate(rhs, known)
+            except Exception:  # noqa: BLE001
+                right = None
+            if pending:
+                verdict = "<span style='color:#8b95a3'>reading…</span>"
+            elif value is None:
+                verdict = "<span style='color:#8b95a3'>skipped - nothing was read</span>"
+            elif right is None or (isinstance(right, str) and "$" in rhs):
+                verdict = "<span style='color:#8b95a3'>depends on a value set while the macro runs</span>"
+            else:
+                r = compare(value, op, right)
+                verdict = (f"{value} {html_escape(op)} {right} → "
+                           f"<b style='color:{'#3ddc84' if r else '#ffb347'}'>{'YES' if r else 'no'}</b>")
+                if r:
+                    nxt = next((t for t in steps[i + 1:i + 6] if t.type == T.LOG), None)
+                    if nxt is not None:
+                        verdict += (f" &nbsp;<span style='color:#8b95a3'>(then: "
+                                    f"{html_escape(interpolate(nxt.params.get('message', ''), dict(known, **{var: value})))})</span>")
+            if s.comment:
+                cond += f" <span style='color:#8b95a3'>; {html_escape(s.comment)}</span>"
+            rows.append(f"{cond}<br>&nbsp;&nbsp;&nbsp;&nbsp;{verdict}")
+        if not rows:
+            return ""
+        return "<span style='color:#c8d0dc'><b>Checks that use it:</b></span><br>" + "<br>".join(rows)
 
     def validate(self):
         if not re.fullmatch(r"[A-Za-z_]\w*", self.var.text().strip().lstrip("$")):

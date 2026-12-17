@@ -77,17 +77,18 @@ class ScreenMapper:
         return int(x0), int(y0), int(x1 - x0), int(y1 - y0)
 
 
-def exclude_from_capture(w: QWidget):
+def exclude_from_capture(w: QWidget, on: bool = True) -> bool:
     """Windows 10 2004+: hide our own overlays from screen capture (mss/BitBlt),
-    so highlights / badges never disturb image searches."""
+    so highlights / badges never disturb image searches. on=False makes the window capturable again.
+    Returns True if Windows accepted it."""
     import sys
     if sys.platform != "win32":
-        return
+        return False
     try:
         import ctypes
-        ctypes.windll.user32.SetWindowDisplayAffinity(int(w.winId()), 0x11)  # WDA_EXCLUDEFROMCAPTURE
+        return bool(ctypes.windll.user32.SetWindowDisplayAffinity(int(w.winId()), 0x11 if on else 0))
     except Exception:
-        pass
+        return False
 
 
 def bgr_to_qimage(img: np.ndarray) -> QImage:
