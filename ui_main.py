@@ -104,6 +104,18 @@ def mono_font(size=10) -> QFont:
 class StepModel(QAbstractTableModel):
     COLS = ["#", "Action", "Value", "Comment"]
     move_requested = Signal(list, int)
+    comment_edited = Signal(int, str)       # row, new text (double-click the Comment cell to edit it in place)
+    editable = True                         # off while a macro plays / records
+
+    def is_comment_cell(self, index) -> bool:
+        if not index.isValid() or not self.editable:
+            return False
+        s = self.macro.steps[index.row()]
+        return index.column() == 3 or (index.column() == 2 and s.type == T.COMMENT)
+
+    @staticmethod
+    def comment_text(s) -> str:
+        return s.params.get("text", "") if s.type == T.COMMENT else (s.comment or "")
 
     def __init__(self, macro: Macro):
         super().__init__()
@@ -208,6 +220,8 @@ class StepModel(QAbstractTableModel):
             if err:
                 tip = f"⚠ {err}\n\n{tip}"
             return tip
+        elif role == Qt.EditRole and c in (2, 3):
+            return self.comment_text(s)
         elif role == Qt.UserRole:   # indentation depth
             return self.struct.depth[r] if r < len(self.struct.depth) else 0
         return None
@@ -215,7 +229,18 @@ class StepModel(QAbstractTableModel):
     def flags(self, index):
         if not index.isValid():
             return Qt.ItemIsDropEnabled
-        return Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled
+        f = Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled
+        if self.is_comment_cell(index):
+            f |= Qt.ItemIsEditable
+        return f
+
+    def setData(self, index, value, role=Qt.EditRole):
+        if role != Qt.EditRole or not self.is_comment_cell(index):
+            return False
+        text = str(value).replace("\n", " ").strip()
+        if text != self.comment_text(self.macro.steps[index.row()]):
+            self.comment_edited.emit(index.row(), text)
+        return True
 
     def supportedDropActions(self):
         return Qt.MoveAction
@@ -836,7 +861,8 @@ class MainWindow(QMainWindow):
         self.model = StepModel(self.macro)
         self.model.move_requested.connect(self.move_rows)
         self.table = StepTable(self.model)
-        self.table.doubleClicked.connect(lambda idx: self.edit_row(idx.row()))
+        self.table.doubleClicked.connect(self._on_double_click)
+        self.model.comment_edited.connect(self._set_comment)
         self.table.customContextMenuRequested.connect(self._context_menu)
 
         self.code = CodeEditor()
@@ -1203,12 +1229,11 @@ class MainWindow(QMainWindow):
         a = self._act("Step single line", self.step_line)
         self._hk_actions.append((a, a.text(), "step"))
         play_menu.addAction(a)
-        self.b_play = self._big_button("Play", "play", lambda: self.play(), play_menu, QToolButton.MenuButtonPopup,
-                                       "Play the macro (or resume when paused)")
+        self.b_play = self._big_button("Play", "play", self._play_button, play_menu, QToolButton.MenuButtonPopup,
+                                       "Play the macro")
         self.b_record = self._big_button("Record", "record", self.toggle_record, self.rec_menu,
                                          QToolButton.MenuButtonPopup,
                                          "Record mouse and keyboard actions (the arrow chooses what is recorded)")
-        self.b_pause = self._big_button("Pause", "pause", self.toggle_pause, tip="Pause / resume playback")
         self.b_step = self._big_button("Step", "step", self.step_line, tip="Execute one line, then pause")
         self.b_stop = self._big_button("Stop", "stop", self.stop_all, tip="Stop playback / recording")
 
@@ -1247,7 +1272,7 @@ class MainWindow(QMainWindow):
         sv.addWidget(self.b_options)
         self._sync_options_button()
 
-        h.addWidget(self._group("Playback", [self.b_play, self.b_record, self.b_pause, self.b_step, self.b_stop,
+        h.addWidget(self._group("Playback", [self.b_play, self.b_record, self.b_step, self.b_stop,
                                              speed_w]))
         h.addWidget(self._sep())
         add_buttons = []
@@ -1343,9 +1368,12 @@ class MainWindow(QMainWindow):
         for a, text, key in getattr(self, "_hk_actions", []):
             combo = hkeys.get(key, "")
             a.setText(f"{text}\t{show(combo)}" if combo else text)
-        tips = {"b_play": ("Play the macro (or resume when paused)", "play"),
+        playing = getattr(self, "state", "idle") == "playing"
+        paused = getattr(self, "state", "idle") in ("paused", "stepping")
+        tips = {"b_play": (("Pause playback" if playing else "Resume playback" if paused else "Play the macro"),
+                           "pause" if playing else "play"),
                 "b_record": ("Record mouse and keyboard actions (the arrow chooses what is recorded)", "record"),
-                "b_pause": ("Pause / resume playback", "pause"), "b_step": ("Execute one line, then pause", "step"),
+                "b_step": ("Execute one line, then pause", "step"),
                 "b_stop": ("Stop playback / recording", "stop")}
         for attr, (tip, key) in tips.items():
             b = getattr(self, attr, None)
@@ -1464,6 +1492,25 @@ class MainWindow(QMainWindow):
         self.insert_steps([step, closer] if closer else [step])
         if closer:
             self.table.select_rows([self._insert_pos() - 2])
+
+    def _on_double_click(self, idx):
+        """Double-click the Comment cell (or a comment line's text) to type the comment right there;
+        anywhere else opens the step editor."""
+        if self.state == "idle" and self.model.is_comment_cell(idx):
+            self.table.edit(idx)
+        else:
+            self.edit_row(idx.row())
+
+    def _set_comment(self, row: int, text: str):
+        if not (0 <= row < len(self.macro.steps)) or self.state != "idle":
+            return
+        self.push_undo()
+        st = self.macro.steps[row]
+        if st.type == T.COMMENT:
+            st.params["text"] = text
+        else:
+            st.comment = text
+        self.model_changed(select=[row])
 
     def edit_row(self, row: int):
         if not (0 <= row < len(self.macro.steps)) or self.state != "idle":
@@ -1961,15 +2008,21 @@ class MainWindow(QMainWindow):
         busy = s != "idle"
         self.b_record.setEnabled(s in ("idle", "recording"))
         self.b_play.setEnabled(s != "recording")
-        self.b_pause.setEnabled(s in ("playing", "paused", "stepping"))
         self.b_stop.setEnabled(busy)
         self.b_step.setEnabled(s in ("idle", "paused", "stepping"))
         self.b_record.setText("Stop rec." if s == "recording" else "Record")
-        self.b_play.setText("Resume" if s in ("paused", "stepping") else "Play")
+        if s == "playing":
+            self.b_play.setText("Pause")
+            self.b_play.setIcon(tool_icon("pause", 34))
+        else:
+            self.b_play.setText("Resume" if s in ("paused", "stepping") else "Play")
+            self.b_play.setIcon(tool_icon("play", 34))
+        self._refresh_hotkey_labels()
         for a in (self.a_edit, self.a_delete, self.a_dup, self.a_toggle, self.a_up, self.a_down, self.a_paste,
                   self.a_cut, self.a_undo, self.a_redo):
             a.setEnabled(not busy)
         self.table.setDragEnabled(not busy)
+        self.model.editable = not busy
         self.code.setReadOnly(busy)
 
     def _start_engine(self, start=0, step_mode=False, test_index=None):
@@ -2081,6 +2134,13 @@ class MainWindow(QMainWindow):
             b = dlg.report.best
             self.log_message("match", f"Auto-Find L{row + 1} {step.params.get('template')}: best "
                                       f"{b.confidence * 100:.1f}% @ {b.scale:.2f}x at ({b.x}, {b.y}) – {dlg.report.verdict}")
+
+    def _play_button(self):
+        """One button: Play when idle, Pause while playing, Resume when paused."""
+        if self.state == "playing":
+            self.toggle_pause()
+        else:
+            self.play()
 
     def toggle_pause(self):
         if self.engine and self.state in ("playing", "paused", "stepping"):

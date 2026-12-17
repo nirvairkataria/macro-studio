@@ -72,12 +72,12 @@ Alternatively, run `pip install easyocr`, which is a large download.
 | | |
 |---|---|
 | **Record** (F9) | Minimizes the window and records clicks, double clicks, drags, the wheel and keys (with hold time). Pauses become `Wait` steps. Press F9 again, or click *Stop* on the floating badge. The ▾ arrow next to *Record* chooses what is recorded: mouse clicks, mouse movement, the wheel, the keyboard and pause waits, each on or off, plus presets such as *Clicks only* and *Keys only*. |
-| **Play** (F10) | Plays the macro. Use the ▾ menu to play from the selected line. *Speed* scales all waits; *Repeat* replays the whole macro (0 = forever). |
+| **Play** (F10) | Plays the macro. While it plays the button turns into **Pause** (F11), and then into **Resume**. Use the ▾ menu to play from the selected line. *Speed* scales all waits; *Repeat* replays the whole macro (0 = forever). |
 | **Options** (under Speed and Repeat) | *When playback ends:* do nothing, close Macro Studio, lock the computer, log off, sleep, hibernate, shut down or restart. A 30-second countdown with *Cancel* and *Do it now* appears first. The button turns yellow and names the choice, for example *Then: Shut down*. By default it only happens when the macro runs to the end. Tick *Also after Stop or an error* to include those too. The choice resets to *Do nothing* each time Macro Studio starts. |
-| **Pause** (F11) / **Step** (F8) | Pause or resume, or run one line at a time. |
+| **Step** (F8) | Run one line at a time. |
 | **Stop** (F12) | Global emergency stop, even while a game has focus. Held keys and buttons are released. |
 | Add Action buttons | Insert any step after the selected line. With several lines selected, *If…* and *Repeat* wrap them. |
-| List view | Drag rows to reorder them. Double-click to edit. Right-click for Duplicate, Disable, Run from here, Test step, Copy and Paste. Disabling an IF or REPEAT disables the whole block. Deleting an IF removes its ELSE/ENDIF and keeps the steps inside it. |
+| List view | Drag rows to reorder them. Double-click to edit. Double-click the *Comment* cell (or a comment line's text) to type the comment right there; Enter saves, Esc cancels. Right-click for Duplicate, Disable, Run from here, Test step, Copy and Paste. Disabling an IF or REPEAT disables the whole block. Deleting an IF removes its ELSE/ENDIF and keeps the steps inside it. |
 | Code view | The same macro as text. Valid edits update the list instantly. Syntax errors are underlined and the list stays unchanged until you fix them. *Help → Code View syntax* lists every command. |
 
 All hotkeys can be changed under **Settings → Hotkeys**, and combos like `ctrl+shift+f12` work. The *Playback*
@@ -97,12 +97,16 @@ A macro can control several windows, even two copies of the same game with the s
   choose the names yourself, for example `Storm` and `Death`.
 * An image or text search can be limited to one window: *Search region → Window*. Use this whenever both
   windows show the same thing (HP globes, Pass button, spellbook), or a search could find it in the wrong window.
-* When you press **Play**, Macro Studio asks which real window each name means: press *Pick* and click on that
-  window. Each window is outlined with its name so you can check, and *Swap* switches two of them. Windows
+* When you press **Play**, Macro Studio asks which real window each name means. Press *Pick*: every open program
+  window is outlined in its own colour on a still picture of the screen, and listed with a dot of the same colour
+  (minimized windows have a hollow grey dot). Point at a window to highlight it, then click it, or double-click it in
+  the list. Windows already chosen for another name are tagged, for example `[now Storm]`. Drag the list by its
+  title if it covers something, and press Esc to cancel. Each chosen window is outlined with its name so you can
+  check, and *Swap* switches two of them. Windows
   are remembered by their Windows ID, which is different for every open window, so identical copies are never
   confused. Untick *Ask me every time* to skip the question while the same windows stay open.
-* *Pick* looks through overlays that cover the screen without being real windows: NVIDIA (GeForce / NVIDIA App),
-  Xbox Game Bar, click-through and invisible windows. The dialog says which ones it skipped.
+* *Pick* leaves out overlays that cover the screen without being real windows: NVIDIA (GeForce / NVIDIA App),
+  Xbox Game Bar, click-through and invisible windows, plus the desktop and taskbar.
 * Keep the windows side by side, not overlapping: searches read the screen, so a covered window can't be seen.
 * Code view: `FOCUS WINDOW "Storm"` and `Region: Window "Storm"`.
 

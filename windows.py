@@ -45,6 +45,7 @@ WS_EX_APPWINDOW = 0x40000
 WS_EX_NOACTIVATE = 0x08000000     # can never become the active window
 # Overlays drawn over games in their own always-on-top window. Most are also caught by their window style;
 # these names are a second line of defence.
+SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}   # desktop and taskbar
 OVERLAY_CLASSES = {"cef-osc-widget"}                       # NVIDIA GeForce Experience / NVIDIA App overlay
 OVERLAY_PROCESSES = {"nvidia share.exe", "nvidia overlay.exe", "nvcontainer.exe", "gamebar.exe",
                      "gamebarftserver.exe", "xboxgamebarwidgets.exe", "medal.exe", "overwolf.exe",
@@ -135,6 +136,48 @@ class _WinBackend:
                 hwnd = int(root)
         return hwnd
 
+    def list_windows(self) -> list[dict]:
+        """Program windows, front to back: what the window picker outlines and lists. Skipped: Macro Studio's own
+        windows, hidden / cloaked windows, overlays, the desktop and taskbar, and popups owned by another window."""
+        ct, wt, u = self.ct, self.wt, self.u32
+        own = self.k32.GetCurrentProcessId()
+        out = []
+        u.GetWindowLongW.restype = ct.c_long
+        u.GetWindow.restype = wt.HWND
+        proto = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+        def cb(h, _):
+            if not u.IsWindowVisible(h):
+                return True
+            pid = wt.DWORD()
+            u.GetWindowThreadProcessId(h, ct.byref(pid))
+            if pid.value == own:
+                return True
+            if self.dwm is not None:
+                cloaked = wt.DWORD()
+                if self.dwm.DwmGetWindowAttribute(h, 14, ct.byref(cloaked), ct.sizeof(cloaked)) == 0 and cloaked.value:
+                    return True
+            hv = int(h)
+            try:
+                c = self._candidate(hv)
+                if overlay_reason(c) or c.get("cls") in SHELL_CLASSES:
+                    return True
+                owner = u.GetWindow(h, 4)                     # GW_OWNER: a popup of another window
+                if owner and u.IsWindowVisible(owner) and not c["exstyle"] & WS_EX_APPWINDOW:
+                    return True
+                title = self.title(hv)
+                rect = self.rect(hv)
+                mini = bool(u.IsIconic(h))
+                if not title.strip() or (not mini and (rect[2] < 40 or rect[3] < 30)):
+                    return True
+                out.append({"hwnd": hv, "title": title, "exe": c.get("exe", ""), "process": self.process(hv),
+                            "rect": rect, "minimized": mini})
+            except Exception:       # vanished mid-scan
+                pass
+            return len(out) < 200
+        u.EnumWindows(proto(cb), 0)
+        return out
+
     def _candidate(self, hv: int) -> dict:
         ct, wt, u = self.ct, self.wt, self.u32
         h = wt.HWND(hv)
@@ -212,7 +255,7 @@ class _WinBackend:
 class _NoBackend:
     def _no(self, *a, **k):
         raise WindowError("Window steps only work on Windows")
-    window_at = exists = title = process = rect = minimized = focus = _no
+    window_at = exists = title = process = rect = minimized = focus = list_windows = _no
 
 
 _backend = None
@@ -244,6 +287,11 @@ def info(hwnd: int) -> WinInfo:
 
 def window_at(x: int, y: int) -> int:
     return backend().window_at(x, y)
+
+
+def list_windows() -> list[dict]:
+    """Program windows front to back: {hwnd, title, exe, process, rect (x, y, w, h), minimized}."""
+    return backend().list_windows()
 
 
 def last_skipped() -> list[str]:

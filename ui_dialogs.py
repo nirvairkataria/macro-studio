@@ -1778,8 +1778,10 @@ class WindowsDialog(QDialog):
         self.setWindowTitle("Choose windows")
         self.setMinimumWidth(640)
         v = QVBoxLayout(self)
-        v.addWidget(hint("This macro controls several windows. For each name, press <b>Pick</b> and click on that "
-                         "window. Each window is outlined with its name so you can check them before starting."))
+        v.addWidget(hint("This macro controls several windows. For each name, press <b>Pick</b>: every open window is "
+                         "outlined in its own colour and listed with a matching dot. Click the window on the screen, or "
+                         "double-click it in the list. Each chosen window is outlined with its name so you can check "
+                         "them before starting."))
         g = QGridLayout()
         g.setColumnStretch(1, 1)
         self.info: dict[str, QLabel] = {}
@@ -1839,23 +1841,15 @@ class WindowsDialog(QDialog):
         self.ok.setEnabled(all(self.windows.is_bound(n) for n in self.names))
 
     def _pick(self, name):
-        sess = SnipSession("point", self)
+        from winpick import WindowPickSession
+        bound = {n: self.windows.BOUND[n] for n in self.names if self.windows.is_bound(n)}
+        sess = WindowPickSession(name, self, bound)
 
-        def done(res):
-            if not res:
-                return
-            try:
-                hwnd = self.windows.window_at(*res["point"])
-            except self.windows.WindowError as e:
-                QMessageBox.warning(self, "Choose windows", str(e))
-                return
-            skipped = self.windows.last_skipped()
+        def done(hwnd):
             if not hwnd:
-                QMessageBox.warning(self, "Choose windows", "There is no program window there." + (
-                    "\n\nOnly overlays: " + ", ".join(skipped) if skipped else ""))
+                if sess.error:
+                    QMessageBox.warning(self, "Choose windows", sess.error)
                 return
-            self.skip_note.setText("Looked through: " + ", ".join(skipped) if skipped else "")
-            self.skip_note.setVisible(bool(skipped))
             for other in self.names:
                 if other != name and self.windows.BOUND.get(other) == hwnd and self.windows.is_bound(other):
                     if QMessageBox.question(self, "Choose windows", f"That window is already {other}. Use it for "
