@@ -115,6 +115,37 @@ clicks* closes without converting anything.
 Search steps have two options for this (usable in any macro): **Hover first** (`Hover: 150ms`) and **If not
 found → Click a fixed spot instead** (`OnFail: Click (812, 440)`).
 
+### Training a step (make an existing image / text search more reliable)
+Right-click a *Find Image*, *If Image*, *Find Text* or *If Text* step and choose **Train this step…** (also in the
+*Edit* menu). The macro does **not** run; you play the game yourself:
+
+* **Click the thing the step should find**, as you normally would. Every click inside the step's search area is
+  an example. Screenshots from up to 1.6 s before the click are kept, so a hover glow or a zoomed card doesn't
+  spoil it. Clicks elsewhere are ignored.
+* Press **F6** when the step should find **nothing** right now (the card is greyed out, the name isn't there,
+  a different enemy…).
+* Press the Stop hotkey (**F12**) or *Done* on the badge when you're finished.
+
+A review window then shows each example with your click (red cross), what it thinks you clicked (green box:
+the part that looks like the step's image, or the words read under the click) and what the step finds now
+(blue dashed). Mark each one *Yes – this is the target* or *No – ignore*. For images you can pick another
+snapshot or drag a box if the guess is wrong. **Analyze** then suggests changes. Each change is explained and
+has a checkbox, with a before/after count (*finds the target in 2/5 examples → 5/5, stays quiet on 3/3
+not-here screens*):
+
+* **Match settings**: tolerance, scale range and colour / detail checks for images; *Similar* and
+  *look-alikes* for text. They only move as far as your examples need, and never so far that a not-here
+  screen would match.
+* **Search area**: only where the target actually appeared. This is off by default for window searches,
+  because a fixed area doesn't follow a window that moves.
+* **Extra looks**: for images, pictures of the target as it really looked when your image didn't match it.
+  They are saved next to the original. For text, the spellings OCR actually produced (e.g. `L0GAN`, `LOGAM`).
+  Extra looks are only added if they don't also match a not-here screen.
+
+Your original image or text is never replaced: playback tries it first, and the extra looks only when it
+isn't found (`Also: ("card_look2.png")` / `Also: ("L0GAN")` in Code View). The image editor's *Clear extra
+looks* button removes them. *Undo* reverts a training.
+
 ### Several game windows (dual-boxing)
 
 A macro can control several windows, even two copies of the same game with the same title.
@@ -297,6 +328,7 @@ import it.
 | `engine.py` | `QThread` playback: IF/ELSE/ENDIF, REPEAT/BREAK, LABEL/GOTO, variables, safe expressions, input backend. |
 | `recorder.py` | Global `pynput` recording and conversion into steps. |
 | `smartrec.py`, `ui_smartrec.py` | Smart Record: screenshots around every click, shape / text detection, the review window. |
+| `trainer.py`, `ui_train.py` | Train this step: watching your clicks, working out better settings / area / extra looks, the review window. |
 | `snipper.py` | Multi-monitor capture overlay (shapes, region, eyedropper) and the match highlight. |
 | `hotkeys.py` | Global hotkeys and key-name handling. |
 | `windows.py` | Named game windows: choosing them by clicking, focusing them, their search regions. |

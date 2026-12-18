@@ -91,6 +91,8 @@ def image_opts(p: dict) -> list[str]:
         o.append(f"Rotate: {fnum(p.get('rotation', 0))}")
     if not p.get("detail_check", True):
         o.append("Detail: off")
+    if p.get("alt_templates"):
+        o.append("Also: (" + ", ".join(q(a) for a in p["alt_templates"]) + ")")
     return o
 
 
@@ -108,6 +110,8 @@ def text_opts(p: dict) -> list[str]:
         o.append(f"MinConf: {fnum(p['min_conf'])}%")
     if int(p.get("occurrence", 1) or 1) > 1:
         o.append(f"Index: {int(p['occurrence'])}")
+    if p.get("alt_texts"):
+        o.append("Also: (" + ", ".join(q(a) for a in p["alt_texts"]) + ")")
     return o
 
 
@@ -315,6 +319,8 @@ def describe(s: Step) -> tuple[str, str]:
             how = f" · ±{fnum(rot)}°"
         detail = (f"{p.get('template') or '(no image)'}   {SHAPE_NAMES.get(p.get('shape', 'rect'))} · {sc}{how} · "
                   f"tol {fnum(p.get('tolerance', 20))}% · {region_text(p)}")
+        if p.get("alt_templates"):
+            detail += f" · +{len(p['alt_templates'])} extra look{'s' if len(p['alt_templates']) != 1 else ''}"
         if t == T.IF_IMAGE:
             return ("If image NOT found" if p.get("negate") else "If image found"), detail
         extra = []
@@ -340,6 +346,8 @@ def describe(s: Step) -> tuple[str, str]:
         if int(p.get("occurrence", 1) or 1) > 1:
             how.append(f"#{int(p['occurrence'])}")
         detail = f"{q(p.get('text', ''))}   {' · '.join(how)} · {region_text(p)}"
+        if p.get("alt_texts"):
+            detail += " · also " + ", ".join(q(a) for a in p["alt_texts"])
         if t == T.IF_TEXT:
             return ("If text NOT found" if p.get("negate") else "If text found"), detail
         extra = []
@@ -513,7 +521,9 @@ _SHAPE_ALIASES = {"rect": "rect", "rectangle": "rect", "box": "rect", "square": 
 
 def _apply_image_opts(opts: dict, p: dict, extra_ok=()):
     for k, v in opts.items():
-        if k == "mask":
+        if k == "also":
+            p["alt_templates"] = _also(v)
+        elif k == "mask":
             sh = _SHAPE_ALIASES.get(v.lower())
             if not sh:
                 raise DslError(f"Unknown mask '{v}' (Rectangle, Circle, Diamond, Freeform)")
@@ -565,9 +575,18 @@ def _apply_image_opts(opts: dict, p: dict, extra_ok=()):
         raise DslError("Perspective needs Mode: Features")
 
 
+def _also(v: str) -> list[str]:
+    items = [_unq(m) for m in _STR.findall(v)]
+    if not items:
+        raise DslError('Also needs quoted names in brackets, e.g. Also: ("look2.png", "look3.png")')
+    return items
+
+
 def _apply_text_opts(opts: dict, p: dict, extra_ok=()):
     for k, v in opts.items():
-        if k == "region":
+        if k == "also":
+            p["alt_texts"] = _also(v)
+        elif k == "region":
             _region(v, p)
         elif k == "case":
             p["case"] = _bool(v)
@@ -900,10 +919,12 @@ IMAGE        IF IMAGE FOUND "enemy.png" [Mask: Diamond, Scale: 0.50-1.50, Tol: 2
                       Detail: off (allow look-alikes - not recommended)
              Timeout: how long to keep looking (default 120s; 10s, 2.5s, 5000ms, Once = no waiting)
              Hover: 150ms (rest on it before clicking)   OnFail: Continue|Stop|Goto label|Click (x, y)
+             Also: ("look2.png", "look3.png")  extra looks, tried when the main image isn't found (from training)
 TEXT (OCR)   FIND TEXT "LOGAN" [Then: Click Left, Timeout: 30s, OnFail: Goto retry]
              IF TEXT FOUND "Victory" [Region: (0,0,800,200)]     IF TEXT NOT FOUND "Loading"
              options: Region: ...  Case: yes  Whole: no (also inside longer words)  Similar: 90%
                       Lookalikes: yes (O=0, I=1=l, S=5, B=8)  MinConf: 60%  Index: 2 (2nd match)
+                      Also: ("L0GAN", "LOGAM")  other spellings to accept (how OCR misreads it)
              Whole-word + 100% similar (default): "LOGAN" never clicks LOGIN, HOGAN, SLOGAN, LOGANS
 READ (OCR)   READ NUMBER $hp [Region: (1500,900,120,40)]    reads the digits in that area into $hp
              READ TEXT $name [Region: (...), Tries: 3]     $found = 1 if it could read it, else 0 ($hp unchanged)

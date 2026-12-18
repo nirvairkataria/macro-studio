@@ -118,13 +118,14 @@ def image_defaults() -> dict:
         monitor=1,
         region_window="",       # region_mode "window": the named window to search in
         region=[0, 0, 0, 0],
+        alt_templates=[],       # extra looks (e.g. from training): also accepted when the main image isn't found
     )
 
 
 def text_defaults() -> dict:
     return dict(text="", case=False, whole_word=True, similarity=100, lookalikes=False, min_conf=0,
                 occurrence=1, region_mode="desktop", monitor=1, region=[0, 0, 0, 0],
-                region_window="")
+                region_window="", alt_texts=[])   # alt_texts: other spellings also accepted (training)
 
 
 DEFAULT_FIND_TIMEOUT_MS = 120_000   # new "Search for image / text" steps wait up to 2 minutes for the target
@@ -269,6 +270,10 @@ class Macro:
                 tpl = s.params["template"]
                 files.add(tpl)
                 files.add(mask_name_for(tpl))
+            if s.type in IMAGE_TYPES:
+                for alt in s.params.get("alt_templates") or []:
+                    files.add(alt)
+                    files.add(mask_name_for(alt))
         return files
 
     def unique_asset_name(self, base: str) -> str:

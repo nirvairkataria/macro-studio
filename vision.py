@@ -833,7 +833,35 @@ def search(hay, origin, tpl, mask, p, fast=True, stop_event=None, progress=None,
 
 
 def find_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=None) -> MatchResult:
-    """High level image search for IF IMAGE / FIND IMAGE step params."""
+    """High level image search for IF IMAGE / FIND IMAGE step params: the image, then its extra looks
+    (alt_templates, e.g. learned by training) on the same screenshot until one is found."""
+    alts = [a for a in (p.get("alt_templates") or []) if a]
+    if not alts:
+        return _find_one_image(assets_dir, p, screenshot, fast, stop_event)
+    if screenshot is None:
+        screenshot = grab(resolve_region(p))
+    res = _find_one_image(assets_dir, p, screenshot, fast, stop_event)
+    if res.found:
+        return res
+    best = res
+    for k, alt in enumerate(alts, 2):
+        if stop_event is not None and stop_event.is_set():
+            break
+        q = dict(p, template=alt, alt_templates=[])
+        try:
+            r = _find_one_image(assets_dir, q, screenshot, fast, stop_event)
+        except VisionError:
+            continue                       # a missing extra-look file must not break the step
+        if r.found:
+            r.note = (r.note + "  " if r.note else "") + f"(extra look #{k - 1}: {alt})"
+            r.elapsed_ms += best.elapsed_ms
+            return r
+        if r.confidence > best.confidence:
+            best = r
+    return best
+
+
+def _find_one_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=None) -> MatchResult:
     t0 = time.perf_counter()
     tpl_name = p.get("template", "")
     if not tpl_name:
@@ -1298,6 +1326,7 @@ def find_text(p: dict, engine: str = "auto", tesseract_cmd: str = "", screenshot
     opts = dict(case=bool(p.get("case")), whole_word=bool(p.get("whole_word", True)), similarity=sim,
                 lookalikes=bool(p.get("lookalikes", False)))
     hits, near_all, read_text = [], [], []
+    alt_used = None
     for variant in _ocr_variants(img):
         if stop_event is not None and stop_event.is_set():
             break
@@ -1305,10 +1334,18 @@ def find_text(p: dict, engine: str = "auto", tesseract_cmd: str = "", screenshot
         if not read_text:
             read_text = [w.text for w in words]
         min_conf = float(p.get("min_conf", 0) or 0) / 100.0
-        hits, near = match_text([w for w in words if w.conf >= min_conf], wanted, **opts)
-        for n in near:
-            if not any(n.text == m.text for m in near_all):
-                near_all.append(n)
+        usable = [w for w in words if w.conf >= min_conf]
+        for k, want in enumerate([wanted] + [a for a in (p.get("alt_texts") or []) if str(a).strip()]):
+            hits, near = match_text(usable, want, **opts)
+            if k == 0:
+                for n in near:
+                    if not any(n.text == m.text for m in near_all):
+                        near_all.append(n)
+            if hits:
+                if k:
+                    near_all = []
+                    alt_used = want
+                break
         if hits:
             break
     res = MatchResult(threshold=sim, mode="text", shape="rect")
@@ -1329,6 +1366,8 @@ def find_text(p: dict, engine: str = "auto", tesseract_cmd: str = "", screenshot
     if near_all:
         shown = ", ".join(f"{n.text!r} {n.similarity * 100:.0f}%" for n in near_all[:4])
         notes.append(f"ignored similar text: {shown}")
+    if hits and alt_used is not None:
+        notes.append(f"matched the extra spelling {alt_used!r}")
     res.note = "; ".join(notes)
     res.elapsed_ms = (time.perf_counter() - t0) * 1000
     return res

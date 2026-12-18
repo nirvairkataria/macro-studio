@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDial
                                QVBoxLayout, QWidget)
 
 import power
+import trainer
 import updater
 import vision
 from dsl import DSL_HELP, describe, parse_script, step_to_line, to_script
@@ -32,6 +33,7 @@ from recorder import Recorder
 from settings import HOTKEY_LABELS, Settings
 from snipper import ScreenMapper, exclude_from_capture, flash_match
 from theme import ACCENT, BORDER, GREEN, MUTED, RED, YELLOW, step_icon, tool_icon
+from ui_train import TrainingBadge
 from ui_dialogs import AutoFindDialog, CountdownDialog, SettingsDialog, StepDialog, WindowsDialog
 
 MIME = "application/x-macrostudio-rows"
@@ -843,6 +845,9 @@ class MainWindow(QMainWindow):
         self.engine: PlaybackEngine | None = None
         self.recorder: Recorder | None = None
         self.badge: RecordingBadge | None = None
+        self.train_badge = None
+        self.train_capture = None
+        self.train_row, self.train_step = -1, None
         self.state = "idle"
         self._code_syncing = False
         self._code_has_errors = False
@@ -973,6 +978,9 @@ class MainWindow(QMainWindow):
         self.a_toggle = self._act("Enable / disable", self.toggle_selected, "Ctrl+/", "toggle")
         self.a_up = self._act("Move up", lambda: self.shift_selected(-1), "Ctrl+Up", "up")
         self.a_down = self._act("Move down", lambda: self.shift_selected(1), "Ctrl+Down", "down")
+        self.a_train = self._act("Train this step…", lambda: self.start_training(self._cur_row()), icon="train",
+                                 tip="Play the game yourself and click what this image / text step should find; "
+                                     "it then suggests better settings, search area and extra looks")
         self.a_selall = self._act("Select all", lambda: self.table.selectAll(), "Ctrl+A")
         self.a_settings = self._act("Settings…", self.open_settings, "Ctrl+,", "settings")
         self.a_find = self._act("Find in code…", lambda: self.open_find(False), "Ctrl+F")
@@ -1063,6 +1071,8 @@ class MainWindow(QMainWindow):
         em.addActions([self.a_cut, self.a_copy, self.a_paste, self.a_selall])
         em.addSeparator()
         em.addActions([self.a_edit, self.a_dup, self.a_toggle, self.a_delete, self.a_up, self.a_down])
+        em.addSeparator()
+        em.addAction(self.a_train)
         em.addSeparator()
         em.addActions([self.a_find, self.a_replace])
         im = mb.addMenu("&Insert")
@@ -1666,6 +1676,8 @@ class MainWindow(QMainWindow):
             m.addAction(tool_icon("test", 18), "Test this step", lambda: self.test_step(r))
             if s.type in IMAGE_TYPES and s.params.get("template"):
                 m.addAction(tool_icon("pick", 18), "Auto-Find on screen…", lambda: self.auto_find_row(r))
+            if trainer.is_trainable(s):
+                m.addAction(tool_icon("train", 18), "Train this step…", lambda: self.start_training(r))
             m.addSeparator()
         ins = m.addMenu("Insert")
         for label, icon, items in ALL_MENUS:
@@ -2011,7 +2023,8 @@ class MainWindow(QMainWindow):
     def _update_state_ui(self):
         s = self.state
         dot = {"idle": (MUTED, "Idle"), "playing": (GREEN, "Playing"), "paused": (YELLOW, "Paused"),
-               "stepping": (YELLOW, "Single-step (press Step)"), "recording": (RED, "Recording")}[s]
+               "stepping": (YELLOW, "Single-step (press Step)"), "recording": (RED, "Recording"),
+               "training": (ACCENT, "Training a step")}[s]
         self.st_state.setText(f'<span style="color:{dot[0]}">●</span> {dot[1]}')
         busy = s != "idle"
         self.b_record.setEnabled(s in ("idle", "recording"))
@@ -2026,8 +2039,9 @@ class MainWindow(QMainWindow):
             self.b_play.setText("Resume" if s in ("paused", "stepping") else "Play")
             self.b_play.setIcon(tool_icon("play", 34))
         self._refresh_hotkey_labels()
+        self.b_play.setEnabled(s not in ("recording", "training"))
         for a in (self.a_edit, self.a_delete, self.a_dup, self.a_toggle, self.a_up, self.a_down, self.a_paste,
-                  self.a_cut, self.a_undo, self.a_redo):
+                  self.a_cut, self.a_undo, self.a_redo, self.a_train):
             a.setEnabled(not busy)
         self.table.setDragEnabled(not busy)
         self.model.editable = not busy
@@ -2069,7 +2083,7 @@ class MainWindow(QMainWindow):
         eng.start()
 
     def play(self, start: int = 0):
-        if self.state == "recording":
+        if self.state in ("recording", "training"):
             return
         if self.engine and self.state in ("paused", "stepping"):
             self.engine.resume()
@@ -2114,7 +2128,7 @@ class MainWindow(QMainWindow):
         self._ensure_windows(ask=True)
 
     def step_line(self):
-        if self.state == "recording":
+        if self.state in ("recording", "training"):
             return
         if self.engine and self.state in ("paused", "stepping", "playing"):
             self.engine.step_once()
@@ -2157,6 +2171,8 @@ class MainWindow(QMainWindow):
     def stop_all(self):
         if self.state == "recording":
             self.stop_record()
+        elif self.state == "training":
+            self.stop_training()
         elif self.engine:
             self.engine.stop()
 
@@ -2283,8 +2299,113 @@ class MainWindow(QMainWindow):
             msg += f" ({converted} click{'s' if converted != 1 else ''} turned into searches)"
         self.log_message("ok", msg)
 
+    # ------------------------------------------------------------ training
+    def start_training(self, row: int):
+        """Train an image / text step: you play, it watches your clicks in the step's search area."""
+        if self.state != "idle" or not (0 <= row < len(self.macro.steps)):
+            return
+        step = self.macro.steps[row]
+        if not trainer.is_trainable(step):
+            QMessageBox.information(self, "Train step", "Only Find Image / If Image / Find Text / If Text steps "
+                                    "can be trained.")
+            return
+        p = step.params
+        if trainer.is_text(step):
+            if not str(p.get("text", "")).strip():
+                QMessageBox.information(self, "Train step", "Enter the text this step looks for first.")
+                return
+        elif not (p.get("template") and os.path.exists(self.macro.asset_path(p["template"]))):
+            QMessageBox.information(self, "Train step", "This step has no image yet – capture one first.")
+            return
+        if p.get("region_mode") == "window" and not self._ensure_windows(ask=False):
+            return
+        try:
+            area = vision.resolve_region(p)
+        except Exception as e:
+            QMessageBox.warning(self, "Train step", f"Can't work out the step's search area: {e}")
+            return
+        stop_key = self.settings["hotkeys"].get("stop", "") or self.settings["hotkeys"].get("record", "")
+        box = QMessageBox(self)
+        box.setWindowTitle("Train this step")
+        box.setIcon(QMessageBox.Information)
+        box.setText("<b>Play normally – the macro does not run.</b>")
+        box.setInformativeText(
+            f"• Each time you click the thing this step should find, that click is an example "
+            f"(only clicks inside its search area, {area[2]}×{area[3]} at ({area[0]}, {area[1]}), count).<br>"
+            "• Press <b>F6</b> when the step should find <b>nothing</b> right now (greyed out, gone, a "
+            "different name…).<br>"
+            f"• Press <b>{stop_key.upper() or 'Done'}</b> or the badge's Done button when you're finished.<br><br>"
+            "Afterwards you confirm the examples and choose which suggested changes to keep. "
+            "Your original image / text is never replaced.")
+        box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+        box.button(QMessageBox.Ok).setText("Start training")
+        if box.exec() != QMessageBox.Ok:
+            return
+        self.train_badge = TrainingBadge(stop_key or "Done")
+        self.train_badge.stop_clicked.connect(self.stop_training)
+        mapper = ScreenMapper()
+        badge = self.train_badge
+        self.train_row = row
+        self.train_step = step.clone()
+        self.train_capture = trainer.TrainCapture(
+            lambda: vision.resolve_region(p), fps=6, ignore_rect_fn=lambda: [mapper.widget_physical_rect(badge)],
+            on_count=badge.counts.emit)
+        self._set_state("training")
+        self.showMinimized()
+        badge.show()
+        self.log_message("info", f"◎ Training step {row + 1} – click the target while you play, F6 = should "
+                                 "find nothing")
+        QTimer.singleShot(350, self._begin_training)
+
+    def _begin_training(self):
+        if self.state == "training" and self.train_capture is not None:
+            try:
+                self.train_capture.start()
+            except Exception as e:
+                self.log_message("error", f"Training failed to start: {e}")
+                self.stop_training()
+
+    def stop_training(self):
+        if self.state != "training":
+            return
+        cap, self.train_capture = self.train_capture, None
+        examples = cap.stop() if cap else []
+        if self.train_badge:
+            self.train_badge.close()
+            self.train_badge = None
+        self._set_state("idle")
+        self.showNormal()
+        self.activateWindow()
+        if cap and cap.errors:
+            self.log_message("warn", "Training: some screenshots failed – " + cap.errors[0])
+        row, step = self.train_row, self.train_step
+        if not examples:
+            self.log_message("warn", "Training finished – no examples (clicks only count inside the step's "
+                                     "search area).")
+            QMessageBox.information(self, "Train step", "No examples were captured. Only clicks inside the step's "
+                                    "search area count – check it with View search area in the step.")
+            return
+        from ui_train import TrainReviewDialog
+        dlg = TrainReviewDialog(step, examples, self.macro, self.settings, self)
+        if not dlg.exec():
+            self.log_message("info", "Training cancelled – step unchanged.")
+            return
+        new = dlg.result_params()
+        if new is None or not (0 <= row < len(self.macro.steps)):
+            return
+        self.push_undo()
+        target = self.macro.steps[row]
+        target.params = new
+        self.model_changed(select=[row])
+        picked = [c.label for c in dlg.report.changes if c.on]
+        self.log_message("ok", f"✦ Step {row + 1} trained: " + " · ".join(picked))
+
     # ------------------------------------------------------------ hotkeys
     def _on_hotkey(self, action):
+        if self.state == "training":
+            if action in ("stop", "record"):
+                self.stop_training()
+            return
         if action == "stop":
             self.stop_all()
         elif action == "record":
@@ -2332,6 +2453,14 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):
         if self.state == "recording":
             self.stop_record()
+        if self.state == "training":
+            if self.train_capture:
+                self.train_capture.stop()
+                self.train_capture = None
+            if self.train_badge:
+                self.train_badge.close()
+                self.train_badge = None
+            self._set_state("idle")
         if self.engine:
             self.engine.stop()
             self.engine.wait(2000)

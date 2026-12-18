@@ -862,6 +862,20 @@ class ImageEditor(Editor):
         right.addWidget(self.name)
         right.addWidget(hint("Masked-out pixels (checkerboard) are ignored while matching, so the background "
                              "behind a diamond / round icon never breaks the match."))
+        alts = list(p.get("alt_templates") or [])
+        self.alt_row = QWidget()
+        ar = QHBoxLayout(self.alt_row)
+        ar.setContentsMargins(0, 0, 0, 0)
+        self.alt_lbl = QLabel()
+        self.alt_lbl.setWordWrap(True)
+        b_clear = QPushButton("Clear extra looks")
+        b_clear.setToolTip("Forget the extra looks learned by training (the files stay in the assets folder)")
+        b_clear.clicked.connect(self._clear_alts)
+        ar.addWidget(self.alt_lbl, 1)
+        ar.addWidget(b_clear)
+        self.alt_row.setVisible(bool(alts))
+        self._set_alt_label(alts)
+        right.addWidget(self.alt_row)
         right.addStretch(1)
         ig.addLayout(right, 1)
         root.addWidget(img_box)
@@ -1143,6 +1157,15 @@ class ImageEditor(Editor):
         if self.step.type == T.FIND_IMAGE and self.onfail.currentData() == "goto" \
                 and not self.fail_label.currentText().strip():
             return "Choose the label to jump to when the image is not found."
+
+    def _set_alt_label(self, alts):
+        self.alt_lbl.setText(f"<b>+{len(alts)} extra look{'s' if len(alts) != 1 else ''}</b> also accepted "
+                             f"(from training): {', '.join(alts)}" if alts else "")
+
+    def _clear_alts(self):
+        self.p["alt_templates"] = []
+        self._set_alt_label([])
+        self.alt_row.setVisible(False)
 
     def params(self):
         p = self.p
@@ -1507,6 +1530,11 @@ class TextEditor(Editor):
         row2.addWidget(self.occ)
         row2.addStretch(1)
         f.addRow("Strictness", row2)
+        self.alts = QLineEdit(", ".join(p.get("alt_texts") or []))
+        self.alts.setPlaceholderText("optional - other spellings to accept, e.g. L0GAN, LOGAM")
+        self.alts.setToolTip("Also accepted when the main text isn't read (comma separated). Training fills this in "
+                             "with the ways OCR actually reads the name.")
+        f.addRow("Also accept", self.alts)
         f.addRow("", hint("Defaults are strict: the exact words must be read, so text in the same font "
                           "with different content (LOGIN, HOGAN, SLOGAN…) is never clicked. Needs Tesseract "
                           "(+ pytesseract) or easyocr. Everything read is stored in $ocr_text."))
@@ -1562,7 +1590,8 @@ class TextEditor(Editor):
         p = self.p
         p.update(text=self.text.text(), case=self.case.isChecked(), whole_word=self.whole.isChecked(),
                  lookalikes=self.look.isChecked(), similarity=self.sim.value(), min_conf=self.minc.value(),
-                 occurrence=self.occ.value())
+                 occurrence=self.occ.value(),
+                 alt_texts=[a.strip() for a in self.alts.text().split(",") if a.strip()])
         self.region.apply(p)
         if self.step.type == T.IF_TEXT:
             p["negate"] = self.cond.currentIndex() == 1
