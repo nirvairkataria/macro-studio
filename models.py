@@ -356,6 +356,8 @@ def shift_steps(steps: list[Step], src: tuple, dst: tuple, scale: tuple = (1.0, 
             p["x"], p["y"] = mx(p["x"]), my(p["y"])
         if n.type == T.MOUSE and p.get("path"):
             p["path"] = [[mx(pt[0]), my(pt[1])] + list(pt[2:]) for pt in p["path"]]
+        if p.get("on_fail") == "click" and p.get("fail_x") is not None and p.get("fail_y") is not None:
+            p["fail_x"], p["fail_y"] = mx(p["fail_x"]), my(p["fail_y"])
         if n.type in REGION_TYPES:
             mode = p.get("region_mode")
             if mode == "region":
@@ -377,6 +379,8 @@ def screen_points(steps: list[Step]) -> list[tuple[int, int]]:
         p = s.params
         if s.type in (T.MOUSE, T.IF_PIXEL) and p.get("x") is not None and p.get("y") is not None:
             pts.append((int(p["x"]), int(p["y"])))
+        if p.get("on_fail") == "click" and p.get("fail_x") is not None and p.get("fail_y") is not None:
+            pts.append((int(p["fail_x"]), int(p["fail_y"])))
         if s.type in REGION_TYPES and p.get("region_mode") == "region":
             x, y, w, h = [int(v) for v in p.get("region", [0, 0, 0, 0])]
             if w and h:

@@ -656,14 +656,24 @@ def build_find_actions(ed, p, ctx) -> QGroupBox:
     ed.onfail.addItem("Continue with next step", "continue")
     ed.onfail.addItem("Stop the macro", "stop")
     ed.onfail.addItem("Goto label…", "goto")
+    ed.onfail.addItem("Click a fixed spot instead", "click")
     ed.onfail.setCurrentIndex(max(0, ed.onfail.findData(p.get("on_fail", "continue"))))
+    ed.hover = spin(0, 5000, int(p.get("hover_ms", 0) or 0), " ms")
+    ed.hover.setSpecialValueText("no - click straight away")
+    ed.hover.setToolTip("Rest the mouse on it this long before clicking. Games can ignore a click that arrives "
+                        "right after the mouse jumps, or only light a button up while it is hovered (150 ms works "
+                        "well).")
+    ed.fail_pt = PointRow(ed, p.get("fail_x", 0) or 0, p.get("fail_y", 0) or 0)
+    ed.fail_pt.setToolTip("Clicked (with the same button) when it isn't found")
     ed.fail_label = QComboBox()
     ed.fail_label.setEditable(True)
     ed.fail_label.addItems(sorted(ctx.get("labels", [])))
     ed.fail_label.setCurrentText(p.get("fail_label", ""))
-    ed.onfail.currentIndexChanged.connect(
-        lambda: ed.fail_label.setEnabled(ed.onfail.currentData() == "goto"))
-    ed.fail_label.setEnabled(ed.onfail.currentData() == "goto")
+    def upd_fail():
+        ed.fail_label.setEnabled(ed.onfail.currentData() == "goto")
+        ed.fail_pt.setVisible(ed.onfail.currentData() == "click")
+    ed.onfail.currentIndexChanged.connect(upd_fail)
+    upd_fail()
     al.addWidget(QLabel("If found"), 0, 0)
     al.addWidget(ed.then, 0, 1, 1, 3)
     al.addWidget(QLabel("Offset"), 1, 0)
@@ -677,6 +687,9 @@ def build_find_actions(ed, p, ctx) -> QGroupBox:
     al.addWidget(QLabel("If not found"), 4, 0)
     al.addWidget(ed.onfail, 4, 1)
     al.addWidget(ed.fail_label, 4, 2, 1, 2)
+    al.addWidget(ed.fail_pt, 5, 1, 1, 3)
+    al.addWidget(QLabel("Hover first"), 6, 0)
+    al.addWidget(ed.hover, 6, 1)
     return abox
 
 
@@ -684,7 +697,8 @@ def find_action_params(ed) -> dict:
     return dict(then=ed.then.currentData(), offset_x=ed.ox.value(), offset_y=ed.oy.value(),
                 random=ed.rnd.value(), timeout=int(round(ed.timeout.value() * 1000)),
                 on_fail=ed.onfail.currentData(),
-                fail_label=ed.fail_label.currentText().strip())
+                fail_label=ed.fail_label.currentText().strip(), hover_ms=ed.hover.value(),
+                fail_x=ed.fail_pt.x.value(), fail_y=ed.fail_pt.y.value())
 
 
 class RegionBox(QGroupBox):

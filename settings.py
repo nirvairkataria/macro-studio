@@ -21,6 +21,8 @@ DEFAULTS = {
     "record_keys": True,
     "move_sample_ms": 60,
     "record_waits": True,
+    "smart_record": False,          # Smart Record: screenshots around every click + review window afterwards
+    "smart_fps": 8,                 # Smart Record screenshots per second (the last ~2.5 s are kept)
     "min_wait_ms": 30,
     "minimize_on_record": True,
     "minimize_on_play": False,

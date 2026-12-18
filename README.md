@@ -89,6 +89,32 @@ or slower, or press *Clear path* to go back to a straight move.
 
 **Waits** show milliseconds plus seconds in the list, for example `5250 ms / 5.25 s`.
 
+### Smart Record (turn recorded clicks into image or text searches)
+Tick **Smart Record** in the ▾ menu next to *Record*. Record as usual. While you record, Macro Studio keeps
+screenshots of the monitor under the mouse from up to 2 seconds before every click (plus one just after it).
+When you stop, a review window lists every click with those snapshots:
+
+* **Click the recorded spot**: plays back exactly as recorded (the default).
+* **Image search**: finds the thing you clicked, even if it moved. The box is detected for you (*Detected
+  shape* follows the outline of the button, card or icon; *Same-colour area* takes a flat-coloured tile) or you
+  pick *Small / Medium / Large*, or drag on the picture to draw your own. Pick an earlier snapshot when the
+  button looked different while the mouse was on it (hover glow, zoomed card). It tells you whether the box is
+  unique on the screen or looks like several places. The click lands where you clicked inside the box.
+* **Text search (OCR)**: the words under the click are read for you (edit them if a letter is wrong), with
+  *Similar* (80% by default) and *look-alikes* (O/0, l/1/I) allowed. The search area suggested around the text
+  is shown dotted yellow on the picture.
+
+For each converted click choose where to search (*the monitor it was clicked on* by default, the suggested text
+area, an area around the click, a named window or the whole desktop), the button, **Hover on it, then click**
+(150 ms, for games that ignore a click right after the mouse jumps) or **Click right away**, how long to wait, and
+what to do if it isn't found. The choice at the bottom (*click the recorded spot instead*, *stop the macro* or
+*skip the click*) is asked before you finish and applies to every click left on *Use the choice at the bottom*.
+*Use these playback settings for all* copies the current click's settings to the others. *Keep all as plain
+clicks* closes without converting anything.
+
+Search steps have two options for this (usable in any macro): **Hover first** (`Hover: 150ms`) and **If not
+found → Click a fixed spot instead** (`OnFail: Click (812, 440)`).
+
 ### Several game windows (dual-boxing)
 
 A macro can control several windows, even two copies of the same game with the same title.
@@ -270,6 +296,7 @@ import it.
 | `updater.py`, `install/` | *Check for updates* and the one-click installer/updater (`MacroStudio-Setup.bat` + `setup.ps1`). |
 | `engine.py` | `QThread` playback: IF/ELSE/ENDIF, REPEAT/BREAK, LABEL/GOTO, variables, safe expressions, input backend. |
 | `recorder.py` | Global `pynput` recording and conversion into steps. |
+| `smartrec.py`, `ui_smartrec.py` | Smart Record: screenshots around every click, shape / text detection, the review window. |
 | `snipper.py` | Multi-monitor capture overlay (shapes, region, eyedropper) and the match highlight. |
 | `hotkeys.py` | Global hotkeys and key-name handling. |
 | `windows.py` | Named game windows: choosing them by clicking, focusing them, their search regions. |

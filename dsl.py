@@ -113,6 +113,8 @@ def text_opts(p: dict) -> list[str]:
 
 def find_opts(p: dict) -> list[str]:
     o = [f"Then: {then_text(p.get('then', 'none'))}"]
+    if int(p.get("hover_ms", 0) or 0) > 0:
+        o.append(f"Hover: {int(p['hover_ms'])}ms")
     if p.get("offset_x") or p.get("offset_y"):
         o.append(f"Offset: ({int(p.get('offset_x', 0))}, {int(p.get('offset_y', 0))})")
     if p.get("random"):
@@ -125,6 +127,8 @@ def find_opts(p: dict) -> list[str]:
         o.append(f"OnFail: Goto {p.get('fail_label', '')}")
     elif of == "stop":
         o.append("OnFail: Stop")
+    elif of == "click":
+        o.append(f"OnFail: Click ({int(p.get('fail_x', 0) or 0)}, {int(p.get('fail_y', 0) or 0)})")
     return o
 
 
@@ -316,12 +320,16 @@ def describe(s: Step) -> tuple[str, str]:
         extra = []
         if p.get("then", "none") != "none":
             extra.append(then_text(p["then"]).lower())
+            if int(p.get("hover_ms", 0) or 0) > 0:
+                extra[-1] += f" (hover {int(p['hover_ms'])} ms)"
         if int(p.get("timeout", 0) or 0):
             extra.append(f"wait ≤ {fmt_secs(p['timeout'])}")
         if p.get("on_fail") == "goto":
             extra.append(f"else goto {p.get('fail_label', '')}")
         elif p.get("on_fail") == "stop":
             extra.append("else stop")
+        elif p.get("on_fail") == "click":
+            extra.append(f"else click ({int(p.get('fail_x', 0) or 0)}, {int(p.get('fail_y', 0) or 0)})")
         return "Search for image", detail + ("  ⇒ " + ", ".join(extra) if extra else "")
     if t in (T.IF_TEXT, T.FIND_TEXT):
         how = []
@@ -337,12 +345,16 @@ def describe(s: Step) -> tuple[str, str]:
         extra = []
         if p.get("then", "none") != "none":
             extra.append(then_text(p["then"]).lower())
+            if int(p.get("hover_ms", 0) or 0) > 0:
+                extra[-1] += f" (hover {int(p['hover_ms'])} ms)"
         if int(p.get("timeout", 0) or 0):
             extra.append(f"wait ≤ {fmt_secs(p['timeout'])}")
         if p.get("on_fail") == "goto":
             extra.append(f"else goto {p.get('fail_label', '')}")
         elif p.get("on_fail") == "stop":
             extra.append("else stop")
+        elif p.get("on_fail") == "click":
+            extra.append(f"else click ({int(p.get('fail_x', 0) or 0)}, {int(p.get('fail_y', 0) or 0)})")
         return "Search for text", detail + ("  ⇒ " + ", ".join(extra) if extra else "")
     if t == T.REPEAT:
         c = int(p.get("count", 1))
@@ -602,15 +614,21 @@ def _apply_find_opts(opts: dict, p: dict):
             p["random"] = max(0, _int(v))
         elif k == "timeout":
             p["timeout"] = _duration_ms(v)
+        elif k == "hover":
+            p["hover_ms"] = _duration_ms(v)
         elif k == "onfail":
             if lv == "continue":
                 p["on_fail"] = "continue"
             elif lv == "stop":
                 p["on_fail"] = "stop"
+            elif lv.startswith("click"):
+                x, y = _point(v)
+                p["on_fail"] = "click"
+                p["fail_x"], p["fail_y"] = x, y
             else:
                 m2 = re.match(r"^goto\s*:?\s*(\S+)$", v.strip(), re.I)
                 if not m2:
-                    raise DslError("OnFail must be Continue, Stop or Goto <label>")
+                    raise DslError("OnFail must be Continue, Stop, Click (x, y) or Goto <label>")
                 p["on_fail"] = "goto"
                 p["fail_label"] = m2.group(1)
 
@@ -776,7 +794,7 @@ def parse_line(body: str) -> Step:
         m = re.match(r"^(?:FIND|SEARCH)\s+(?:FOR\s+)?(IMAGE|TEXT)\s+", main, re.I)
         if not m:
             raise DslError('Syntax: FIND IMAGE "file.png" [options]  or  FIND TEXT "words" [options]')
-        extra = ("then", "offset", "random", "timeout", "onfail")
+        extra = ("then", "offset", "random", "timeout", "onfail", "hover")
         if m.group(1).upper() == "TEXT":
             st = Step.new(T.FIND_TEXT, text=_string(main, "text to find"))
             _apply_text_opts(opts, st.params, extra_ok=extra)
@@ -881,6 +899,7 @@ IMAGE        IF IMAGE FOUND "enemy.png" [Mask: Diamond, Scale: 0.50-1.50, Tol: 2
                       Rotate: 30 (search ±30°)  Mode: Features (fast, any rotation)  Perspective: yes
                       Detail: off (allow look-alikes - not recommended)
              Timeout: how long to keep looking (default 120s; 10s, 2.5s, 5000ms, Once = no waiting)
+             Hover: 150ms (rest on it before clicking)   OnFail: Continue|Stop|Goto label|Click (x, y)
 TEXT (OCR)   FIND TEXT "LOGAN" [Then: Click Left, Timeout: 30s, OnFail: Goto retry]
              IF TEXT FOUND "Victory" [Region: (0,0,800,200)]     IF TEXT NOT FOUND "Loading"
              options: Region: ...  Case: yes  Whole: no (also inside longer words)  Similar: 90%

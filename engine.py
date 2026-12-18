@@ -652,18 +652,33 @@ class PlaybackEngine(QThread):
             if res.found or time.perf_counter() >= deadline:
                 break
             self.sleep(interval, scaled=False)
+        then = p.get("then", "none")
         if res.found:
-            then = p.get("then", "none")
             if then != "none":
                 x, y = self._match_point(p.get("offset_x", 0), p.get("offset_y", 0), p.get("random", 0))
-                self.backend.move(x, y)
-                if then in ("left", "right", "middle"):
-                    self._click_delay()
-                    self.backend.click(then)
-                elif then == "double":
-                    self._click_delay()
-                    self.backend.click("left", 2)
+                self._find_click(then, x, y, int(p.get("hover_ms", 0) or 0))
+        elif p.get("on_fail") == "click" and p.get("fail_x") is not None and p.get("fail_y") is not None:
+            # not found: click the fixed fallback spot (e.g. where the click was recorded) with the same button
+            self.log.emit("warn", f"L{i + 1} not found → clicking the fallback spot ({int(p['fail_x'])}, "
+                                  f"{int(p['fail_y'])})")
+            self._find_click(then if then != "none" else "left", int(p["fail_x"]), int(p["fail_y"]),
+                             int(p.get("hover_ms", 0) or 0))
         return res
+
+    def _find_click(self, then: str, x: int, y: int, hover_ms: int = 0):
+        """Move to (x, y) and do the 'Then' action. hover_ms > 0: rest on the spot first (games can ignore a
+        click that arrives right after the mouse jumps, and some highlight a button only while hovered)."""
+        self.backend.move(x, y)
+        if then not in ("left", "right", "middle", "double"):
+            return
+        if hover_ms > 0:
+            self.sleep(hover_ms, scaled=False)
+        else:
+            self._click_delay()
+        if then == "double":
+            self.backend.click("left", 2)
+        else:
+            self.backend.click(then)
 
     def _move_path(self, path, duration_ms: int):
         """Replay a recorded mouse path [(x, y, ms), ...] with its original timing (scaled to duration_ms)."""

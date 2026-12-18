@@ -22,9 +22,12 @@ DOUBLE_CLICK_MS = 400
 class Recorder(QObject):
     event_count = Signal(int)
 
-    def __init__(self, settings: dict, ignore_keys: set[str] | None = None, ignore_rect_fn=None, parent=None):
+    def __init__(self, settings: dict, ignore_keys: set[str] | None = None, ignore_rect_fn=None, parent=None,
+                 smart=None):
         super().__init__(parent)
         self.settings = settings
+        self.smart = smart                       # smartrec.SmartCapture: screen snapshots around every click
+        self.shots: list = []
         self.ignore_keys = {k for k in (ignore_keys or set())}
         self.ignore_rect_fn = ignore_rect_fn     # -> list of (x, y, w, h) physical rects to ignore clicks in
         self.events: list[tuple] = []
@@ -49,6 +52,8 @@ class Recorder(QObject):
         self._key_l = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
         self._mouse_l.daemon = True
         self._key_l.daemon = True
+        if self.smart is not None:
+            self.smart.start()
         self._mouse_l.start()
         self._key_l.start()
 
@@ -61,17 +66,21 @@ class Recorder(QObject):
                 except Exception:
                     pass
         self._mouse_l = self._key_l = None
+        if self.smart is not None:
+            self.shots = self.smart.stop()
         with self._lock:
             events = list(self.events)
-        return events_to_steps(events, self.settings)
+        return events_to_steps(events, self.settings, tag_clicks=self.smart is not None)
 
     # ---- listeners (pynput threads) ---------------------------------------
-    def _add(self, *ev):
+    def _add(self, *ev) -> float:
+        t = time.perf_counter()
         with self._lock:
-            self.events.append((time.perf_counter(),) + ev)
+            self.events.append((t,) + ev)
             n = len(self.events)
         if n % 5 == 0:
             self.event_count.emit(n)
+        return t
 
     def _in_ignored_rect(self, x, y) -> bool:
         if not self.ignore_rect_fn:
@@ -106,7 +115,9 @@ class Recorder(QObject):
         if not pressed and btn in self._ignored_buttons:
             self._ignored_buttons.discard(btn)
             return
-        self._add("down" if pressed else "up", int(x), int(y), btn)
+        t = self._add("down" if pressed else "up", int(x), int(y), btn)
+        if pressed and self.smart is not None:
+            self.smart.on_click(t, int(x), int(y), btn)
 
     def _on_scroll(self, x, y, dx, dy, injected=False):
         if not self.recording or injected or dy == 0 or not self.settings.get("record_scroll", True):
@@ -144,8 +155,9 @@ class Recorder(QObject):
         self._add("kup", name)
 
 
-def events_to_steps(events: list[tuple], settings: dict) -> list[Step]:
-    """Convert raw (t, kind, ...) events into Steps."""
+def events_to_steps(events: list[tuple], settings: dict, tag_clicks: bool = False) -> list[Step]:
+    """Convert raw (t, kind, ...) events into Steps. tag_clicks: click steps get a temporary "_rec_t" param
+    (press time) so Smart Record can pair them with their snapshots - remove it before keeping the steps."""
     record_waits = settings.get("record_waits", True)
     min_wait = int(settings.get("min_wait_ms", 30))
     steps: list[Step] = []
@@ -203,6 +215,8 @@ def events_to_steps(events: list[tuple], settings: dict) -> list[Step]:
                 else:
                     add_wait(t)
                     steps.append(Step.new(T.MOUSE, action="click", button=btn, x=x, y=y))
+                    if tag_clicks:
+                        steps[-1].params["_rec_t"] = t
                     last_click = (t, x, y, btn, len(steps) - 1)
                     last_t = up[0]
             else:

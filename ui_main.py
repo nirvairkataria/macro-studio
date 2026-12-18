@@ -776,7 +776,8 @@ class StickyMenu(QMenu):
 
 REC_OPTIONS = [("record_clicks", "Mouse clicks and drags"), ("record_mouse_moves", "Mouse movement"),
                ("record_scroll", "Mouse wheel"), ("record_keys", "Keyboard"),
-               ("record_waits", "Wait steps for pauses between actions")]
+               ("record_waits", "Wait steps for pauses between actions"),
+               ("smart_record", "Smart Record: snapshots of every click, then choose image / text searches")]
 REC_PRESETS = [("Everything (clicks, movement, wheel, keys)",
                 dict(record_clicks=True, record_mouse_moves=True, record_scroll=True, record_keys=True)),
                ("Clicks and keys, no movement (default)",
@@ -994,7 +995,7 @@ class MainWindow(QMainWindow):
         heading("What to record")
         self.rec_actions = {}
         for key, text in REC_OPTIONS:
-            if key == "record_waits":
+            if key in ("record_waits", "smart_record"):
                 m.addSeparator()
             a = m.addAction(text)
             a.setCheckable(True)
@@ -1002,6 +1003,10 @@ class MainWindow(QMainWindow):
             self.rec_actions[key] = a
         self.rec_actions["record_mouse_moves"].setToolTip("Adds a Move step every few milliseconds while the "
                                                           "mouse moves (interval: Settings > Recording)")
+        self.rec_actions["smart_record"].setToolTip(
+            "While recording, keeps screenshots from up to 2 s before every click. When you stop, a window lets "
+            "you turn each click into an image search (the thing you clicked) or a text search (the words under "
+            "it), so the macro still works when things move.")
         m.addSeparator()
         heading("Presets")
         for text, vals in REC_PRESETS:
@@ -1033,7 +1038,10 @@ class MainWindow(QMainWindow):
         names = {"record_clicks": "clicks", "record_mouse_moves": "movement", "record_scroll": "wheel",
                  "record_keys": "keys", "record_waits": "waits"}
         on = [n for k, n in names.items() if self.settings.get(k, k != "record_mouse_moves")]
-        return ", ".join(on) if on else "nothing"
+        txt = ", ".join(on) if on else "nothing"
+        if self.settings.get("smart_record") and self.settings.get("record_clicks", True):
+            txt += " · Smart Record"
+        return txt
 
     def _build_menu(self):
         mb = self.menuBar()
@@ -2221,8 +2229,12 @@ class MainWindow(QMainWindow):
         self.badge.stop_clicked.connect(self.stop_record)
         mapper = ScreenMapper()
         badge = self.badge
+        smart = None
+        if self.settings.get("smart_record") and self.settings.get("record_clicks", True):
+            import smartrec
+            smart = smartrec.SmartCapture(fps=float(self.settings.get("smart_fps", 8) or 8))
         self.recorder = Recorder(self.settings.snapshot(), ignore,
-                                 ignore_rect_fn=lambda: [mapper.widget_physical_rect(badge)])
+                                 ignore_rect_fn=lambda: [mapper.widget_physical_rect(badge)], smart=smart)
         self.recorder.event_count.connect(self.badge.set_count)
         self._set_state("recording")
         if self.settings.get("minimize_on_record", True):
@@ -2242,7 +2254,9 @@ class MainWindow(QMainWindow):
     def stop_record(self):
         if self.state != "recording":
             return
-        steps = self.recorder.stop() if self.recorder else []
+        rec = self.recorder
+        steps = rec.stop() if rec else []
+        shots = rec.shots if rec else []
         self.recorder = None
         if self.badge:
             self.badge.close()
@@ -2250,9 +2264,24 @@ class MainWindow(QMainWindow):
         self._set_state("idle")
         self.showNormal()
         self.activateWindow()
+        converted = 0
+        if rec is not None and rec.smart is not None and any("_rec_t" in s.params for s in steps):
+            if rec.smart.errors:
+                self.log_message("warn", "Smart Record: some screenshots failed – " + rec.smart.errors[0])
+            from ui_smartrec import SmartReviewDialog
+            dlg = SmartReviewDialog(steps, shots, self.macro, self.settings, self)
+            if dlg.exec():
+                new = dlg.result_steps()
+                converted = sum(1 for a, b in zip(steps, new) if a is not b)
+                steps = new
+        for s in steps:
+            s.params.pop("_rec_t", None)
         if steps:
             self.insert_steps(steps)
-        self.log_message("ok", f"■ Recording finished – {len(steps)} steps added")
+        msg = f"■ Recording finished – {len(steps)} steps added"
+        if converted:
+            msg += f" ({converted} click{'s' if converted != 1 else ''} turned into searches)"
+        self.log_message("ok", msg)
 
     # ------------------------------------------------------------ hotkeys
     def _on_hotkey(self, action):
