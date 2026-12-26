@@ -146,6 +146,64 @@ Your original image or text is never replaced: playback tries it first, and the 
 isn't found (`Also: ("card_look2.png")` / `Also: ("L0GAN")` in Code View). The image editor's *Clear extra
 looks* button removes them. *Undo* reverts a training.
 
+### Failure snapshots (why didn't it find it?)
+
+While a macro plays, every search that gives up – and every IF / trigger check that only *just* missed – is saved
+with its screenshot and scores. It happens in the background and never slows the macro or interrupts it.
+When the macro stops you get one question: **Review now / Later / Don't ask again**
+(or open them any time: **Playback ▸ Review failure snapshots…**).
+
+The review window groups the misses by step. For each one it shows the searched area with the best candidate
+boxed, and the numbers: *best match 71 % – needed 80 % → 9 % short*, overall shape / fine details / colour / size
+for images, or *closest read "L0GAN" = 83 % similar* for text. Answer **should this have been accepted?**
+(drag a box if the target was somewhere else), then press **Improve this step with my answers…** – your
+answers become training examples and the usual training review suggests better settings, search area or
+extra looks. The last 15 playbacks of each macro are kept; turn saving off in the Playback menu.
+
+### Subroutines (SUB … END SUB, CALL)
+
+```
+CALL cast_card ($card = "tempest.png", $win = "Storm")
+...
+SUB cast_card
+    FIND IMAGE "{$card}" [Window: "{$win}", Timeout: 10s]
+    IF $found == 0
+        RETURN
+    ENDIF
+    ...
+END SUB
+```
+
+A subroutine only runs when it is called, then the macro carries on after the CALL. Values passed with the call
+are normal variables and can be used inside names: `"{$card}"`, `Window: "{$win}"`. Labels and GOTO still work
+inside a subroutine (a GOTO to a label outside it leaves it). **Right-click a LABEL ▸ Turn into a subroutine…**
+converts the steps under it – up to the next label, the end of the macro or a line you choose – leaves a CALL
+where they were, and can change the `GOTO : label` lines elsewhere into CALLs. Select steps and right-click to
+turn exactly those into one.
+
+### Triggers (WHENEVER this appears)
+
+```
+WHEN IMAGE FOUND "return_button.png" [Region: (0,0,800,600), Every: 2s, After: Goto main, Cooldown: 5s]
+    FIND IMAGE "return_button.png" [Then: Click Left, Timeout: Once]
+END WHEN
+```
+
+A trigger is watched in the background the whole time the macro runs, wherever the macro is – in a loop, in a
+long wait, waiting for another image. When it is seen, its steps run straight away (between two steps or during a
+wait), and then the macro **carries on**, **restarts**, **goes to a label** or **stops**. Use it for anything
+that can pop up at any time and would otherwise leave the macro stuck: a disconnect dialog, a "battle over"
+screen, a level-up window. `WHEN … NOT FOUND` fires when something disappears.
+
+### Check the click worked (Verify) and Wait till still
+
+Search steps have **Check the click worked**: after clicking, check that the thing disappeared, that the spot
+changed, or that another image appeared / disappeared – and if not, find it again and click again (up to N times).
+If it still didn't work it counts as *not found* (your stop / goto / continue choice) and `$verified` is 0.
+**Wait till still** waits after moving onto the target until it stops moving (cards that zoom in on hover)
+before clicking. **Wait ▸ Wait until the screen is still** (`WAIT STILL`) waits until an area stops changing –
+faster and more reliable than a fixed wait after an animation.
+
 ### Several game windows (dual-boxing)
 
 A macro can control several windows, even two copies of the same game with the same title.
@@ -328,6 +386,7 @@ import it.
 | `engine.py` | `QThread` playback: IF/ELSE/ENDIF, REPEAT/BREAK, LABEL/GOTO, variables, safe expressions, input backend. |
 | `recorder.py` | Global `pynput` recording and conversion into steps. |
 | `smartrec.py`, `ui_smartrec.py` | Smart Record: screenshots around every click, shape / text detection, the review window. |
+| `snapshots.py`, `ui_snapshots.py` | Failure snapshots: saving misses in the background while playing, the review window. |
 | `trainer.py`, `ui_train.py` | Train this step: watching your clicks, working out better settings / area / extra looks, the review window. |
 | `snipper.py` | Multi-monitor capture overlay (shapes, region, eyedropper) and the match highlight. |
 | `hotkeys.py` | Global hotkeys and key-name handling. |

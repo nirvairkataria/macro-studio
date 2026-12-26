@@ -817,8 +817,8 @@ def box_guess(ex: Example, box, tpl, mask, p) -> Guess:
 
 
 def is_trainable(step) -> bool:
-    return step.type in (T.IF_IMAGE, T.FIND_IMAGE, T.IF_TEXT, T.FIND_TEXT)
+    return step.type in (T.IF_IMAGE, T.FIND_IMAGE, T.IF_TEXT, T.FIND_TEXT, T.WHEN_IMAGE, T.WHEN_TEXT)
 
 
 def is_text(step) -> bool:
-    return step.type in (T.IF_TEXT, T.FIND_TEXT)
+    return step.type in (T.IF_TEXT, T.FIND_TEXT, T.WHEN_TEXT)

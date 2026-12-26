@@ -23,6 +23,9 @@ DEFAULTS = {
     "record_waits": True,
     "smart_record": False,          # Smart Record: screenshots around every click + review window afterwards
     "smart_fps": 8,                 # Smart Record screenshots per second (the last ~2.5 s are kept)
+    "failure_snapshots": True,      # keep the screenshot + scores of every search that gave up (review later)
+    "snapshot_near_misses": True,   # ... and of IF / trigger checks that only just missed
+    "snapshot_review_prompt": True, # offer the review when a macro stops after misses
     "min_wait_ms": 30,
     "minimize_on_record": True,
     "minimize_on_play": False,

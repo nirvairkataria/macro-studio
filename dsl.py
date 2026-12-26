@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import re
 
-from models import (COMPARE_OPS, DEFAULT_FIND_TIMEOUT_MS, SHAPE_NAMES, Step, T, analyze, default_params,
-                    fmt_ms, fmt_secs)
+from models import (COMPARE_OPS, DEFAULT_FIND_TIMEOUT_MS, SHAPE_NAMES, Step, T, analyze, call_args_text,
+                    default_params, fmt_ms, fmt_secs, parse_call_args)
 
 
 class DslError(Exception):
@@ -133,7 +133,49 @@ def find_opts(p: dict) -> list[str]:
         o.append("OnFail: Stop")
     elif of == "click":
         o.append(f"OnFail: Click ({int(p.get('fail_x', 0) or 0)}, {int(p.get('fail_y', 0) or 0)})")
+    if int(p.get("settle_ms", 0) or 0) > 0:
+        o.append(f"Settle: {int(p['settle_ms'])}ms")
+    o += verify_opts(p)
     return o
+
+
+def verify_opts(p: dict) -> list[str]:
+    v = p.get("verify", "none")
+    if v in (None, "", "none"):
+        return []
+    o = [{"gone": "Verify: Gone", "changed": "Verify: Changed",
+          "image_gone": f"Verify: Gone {q(p.get('verify_image', ''))}",
+          "image_appears": f"Verify: Appears {q(p.get('verify_image', ''))}"}.get(v, "Verify: Gone")]
+    if v in ("image_gone", "image_appears") and int(p.get("verify_tol", 20)) != 20:
+        o.append(f"VerifyTol: {fnum(p['verify_tol'])}%")
+    if int(p.get("verify_wait", 600)) != 600:
+        o.append(f"VerifyWait: {int(p['verify_wait'])}ms")
+    if int(p.get("retries", 2)) != 2:
+        o.append(f"Retries: {int(p['retries'])}")
+    return o
+
+
+def trigger_opts(p: dict) -> list[str]:
+    o = [f"Every: {fmt_secs(p.get('every_ms', 2000)).replace(' ', '')}"]
+    a = p.get("after", "resume")
+    o.append("After: " + {"resume": "Resume", "restart": "Restart", "stop": "Stop"}.get(
+        a, f"Goto {p.get('after_label', '')}"))
+    if int(p.get("cooldown_ms", 3000)) != 3000:
+        o.append(f"Cooldown: {fmt_secs(p['cooldown_ms']).replace(' ', '')}")
+    return o
+
+
+def _verify_desc(p: dict) -> list[str]:
+    out = []
+    if int(p.get("settle_ms", 0) or 0) > 0:
+        out.append(f"wait till still {int(p['settle_ms'])} ms")
+    v = p.get("verify", "none")
+    if v and v != "none":
+        what = {"gone": "it's gone", "changed": "the spot changed",
+                "image_gone": f"{p.get('verify_image', '')} is gone",
+                "image_appears": f"{p.get('verify_image', '')} appears"}.get(v, v)
+        out.append(f"check {what} (×{int(p.get('retries', 2)) + 1})")
+    return out
 
 
 def then_text(v: str) -> str:
@@ -235,6 +277,29 @@ def step_to_line(s: Step) -> str:
     if t == T.FOCUS_WINDOW:
         w = int(p.get("wait", 150) or 0)
         return f"FOCUS WINDOW {q(p.get('window', ''))}" + (f" [Wait: {w}]" if w != 150 else "")
+    if t == T.SUB:
+        return f"SUB {p.get('name', '')}"
+    if t == T.END_SUB:
+        return "END SUB"
+    if t == T.CALL:
+        args = call_args_text(p.get("args"))
+        return f"CALL {p.get('name', '')}" + (f" ({args})" if args else "")
+    if t == T.RETURN:
+        return "RETURN"
+    if t == T.WHEN_IMAGE:
+        neg = "NOT FOUND" if p.get("negate") else "FOUND"
+        return f"WHEN IMAGE {neg} {q(p.get('template', ''))} [{', '.join(image_opts(p) + trigger_opts(p))}]"
+    if t == T.WHEN_TEXT:
+        neg = "NOT FOUND" if p.get("negate") else "FOUND"
+        return f"WHEN TEXT {neg} {q(p.get('text', ''))} [{', '.join(text_opts(p) + trigger_opts(p))}]"
+    if t == T.END_WHEN:
+        return "END WHEN"
+    if t == T.WAIT_STILL:
+        o = [f"Region: {region_text(p)}", f"Quiet: {int(p.get('quiet_ms', 300))}ms",
+             f"Timeout: {fmt_secs(p.get('timeout', 5000)).replace(' ', '')}"]
+        if float(p.get("sensitivity", 2)) != 2:
+            o.append(f"Sensitivity: {fnum(p['sensitivity'])}%")
+        return f"WAIT STILL [{', '.join(o)}]"
     return f"# unknown step {t}"
 
 
@@ -336,6 +401,7 @@ def describe(s: Step) -> tuple[str, str]:
             extra.append("else stop")
         elif p.get("on_fail") == "click":
             extra.append(f"else click ({int(p.get('fail_x', 0) or 0)}, {int(p.get('fail_y', 0) or 0)})")
+        extra += _verify_desc(p)
         return "Search for image", detail + ("  ⇒ " + ", ".join(extra) if extra else "")
     if t in (T.IF_TEXT, T.FIND_TEXT):
         how = []
@@ -363,6 +429,7 @@ def describe(s: Step) -> tuple[str, str]:
             extra.append("else stop")
         elif p.get("on_fail") == "click":
             extra.append(f"else click ({int(p.get('fail_x', 0) or 0)}, {int(p.get('fail_y', 0) or 0)})")
+        extra += _verify_desc(p)
         return "Search for text", detail + ("  ⇒ " + ", ".join(extra) if extra else "")
     if t == T.REPEAT:
         c = int(p.get("count", 1))
@@ -379,6 +446,28 @@ def describe(s: Step) -> tuple[str, str]:
     if t == T.FOCUS_WINDOW:
         w = int(p.get("wait", 150) or 0)
         return "Focus window", f"{q(p.get('window', ''))}" + (f"  then wait {fmt_ms(w)}" if w else "")
+    if t == T.SUB:
+        return "Subroutine", f"{p.get('name', '')}   (runs only when CALLed)"
+    if t == T.END_SUB:
+        return "End subroutine", ""
+    if t == T.CALL:
+        args = call_args_text(p.get("args"))
+        return "Call", str(p.get("name", "")) + (f"   with {args}" if args else "")
+    if t == T.RETURN:
+        return "Return", "leave the subroutine / trigger here"
+    if t in (T.WHEN_IMAGE, T.WHEN_TEXT):
+        what = (p.get("template") or "(no image)") if t == T.WHEN_IMAGE else q(p.get("text", ""))
+        a = p.get("after", "resume")
+        after = {"resume": "then carry on where it was", "restart": "then restart the macro",
+                 "stop": "then stop the macro"}.get(a, f"then goto {p.get('after_label', '')}")
+        verb = "disappears" if p.get("negate") else "appears"
+        return (f"Whenever {'image' if t == T.WHEN_IMAGE else 'text'} {verb}",
+                f"{what}   checked every {fmt_secs(p.get('every_ms', 2000))} · {region_text(p)}  ⇒ {after}")
+    if t == T.END_WHEN:
+        return "End trigger", ""
+    if t == T.WAIT_STILL:
+        return "Wait until still", (f"{region_text(p)} unchanged for {fmt_ms(p.get('quiet_ms', 300))}  "
+                                    f"(give up after {fmt_secs(p.get('timeout', 5000))})")
     return s.info["name"], ""
 
 
@@ -635,6 +724,31 @@ def _apply_find_opts(opts: dict, p: dict):
             p["timeout"] = _duration_ms(v)
         elif k == "hover":
             p["hover_ms"] = _duration_ms(v)
+        elif k == "settle":
+            p["settle_ms"] = _duration_ms(v)
+        elif k == "verify":
+            m2 = re.match(r'^(gone|changed?|appears?|none|off)\s*("(?:[^"\\]|\\.)*")?\s*$', v.strip(), re.I)
+            if not m2:
+                raise DslError('Verify must be Gone, Changed, Gone "image.png" or Appears "image.png"')
+            word, img = m2.group(1).lower(), (_unq(m2.group(2)[1:-1]) if m2.group(2) else "")
+            if word in ("none", "off"):
+                p["verify"] = "none"
+            elif word.startswith("change"):
+                p["verify"] = "changed"
+            elif word.startswith("appear"):
+                if not img:
+                    raise DslError('Verify: Appears needs an image, e.g. Verify: Appears "done.png"')
+                p["verify"], p["verify_image"] = "image_appears", img
+            else:
+                p["verify"] = "image_gone" if img else "gone"
+                if img:
+                    p["verify_image"] = img
+        elif k == "verifytol":
+            p["verify_tol"] = max(0, min(100, _float(v, "tolerance")))
+        elif k == "verifywait":
+            p["verify_wait"] = _duration_ms(v)
+        elif k == "retries":
+            p["retries"] = max(0, min(20, _int(v)))
         elif k == "onfail":
             if lv == "continue":
                 p["on_fail"] = "continue"
@@ -716,6 +830,55 @@ def parse_line(body: str) -> Step:
             op = "==" if m.group(2) == "=" else m.group(2)
             return Step.new(T.IF_VAR, name=m.group(1), op=op, value=m.group(3).strip())
         raise DslError("Unknown IF. Use IF $var == value, IF IMAGE FOUND, IF PIXEL AT, IF TEXT FOUND")
+
+    m = re.match(r"^SUB\s*:?\s*([A-Za-z_][\w\-]*)\s*$", body, re.I)
+    if m:
+        return Step.new(T.SUB, name=m.group(1))
+    if kw == "SUB":
+        raise DslError("SUB syntax: SUB name   ...   END SUB")
+    if up in ("END SUB", "ENDSUB", "END_SUB"):
+        return Step.new(T.END_SUB)
+    m = re.match(r"^CALL\s*:?\s*([A-Za-z_][\w\-]*)\s*(?:\((.*)\))?\s*$", body, re.I)
+    if m:
+        try:
+            args = parse_call_args(m.group(2) or "")
+        except ValueError as e:
+            raise DslError(str(e))
+        return Step.new(T.CALL, name=m.group(1), args=args)
+    if kw == "CALL":
+        raise DslError('CALL syntax: CALL name   or   CALL name ($win = "Storm", $card = "x.png")')
+    if up == "RETURN":
+        return Step.new(T.RETURN)
+    if up in ("END WHEN", "ENDWHEN", "END_WHEN"):
+        return Step.new(T.END_WHEN)
+    if kw == "WHEN":
+        main, opts = split_opts(body)
+        m = re.match(r"^WHEN\s+(IMAGE|TEXT)\s+(NOT\s+)?(?:FOUND|APPEARS)\s+", main, re.I)
+        if not m:
+            raise DslError('Syntax: WHEN IMAGE FOUND "file.png" [options]   or   WHEN TEXT FOUND "words" [options]')
+        trig = ("every", "after", "cooldown")
+        if m.group(1).upper() == "TEXT":
+            st = Step.new(T.WHEN_TEXT, text=_string(main[m.end() - 1:], "text"), negate=bool(m.group(2)))
+            _apply_text_opts(opts, st.params, extra_ok=trig)
+        else:
+            st = Step.new(T.WHEN_IMAGE, template=_string(main[m.end() - 1:], "image file name"),
+                          negate=bool(m.group(2)))
+            _apply_image_opts(opts, st.params, extra_ok=trig)
+        for k, v in opts.items():
+            if k == "every":
+                st.params["every_ms"] = max(200, _duration_ms(v))
+            elif k == "cooldown":
+                st.params["cooldown_ms"] = _duration_ms(v)
+            elif k == "after":
+                lv = v.strip().lower()
+                if lv in ("resume", "continue", "restart", "stop"):
+                    st.params["after"] = "resume" if lv == "continue" else lv
+                else:
+                    m2 = re.match(r"^goto\s*:?\s*(\S+)$", v.strip(), re.I)
+                    if not m2:
+                        raise DslError("After must be Resume, Restart, Stop or Goto <label>")
+                    st.params["after"], st.params["after_label"] = "goto", m2.group(1)
+        return st
 
     main, opts = split_opts(body)
     mwords = main.split()
@@ -799,6 +962,20 @@ def parse_line(body: str) -> Step:
             else:
                 raise DslError(f"Unknown option '{k}'")
         return st
+    if kw == "WAIT" and len(mwords) >= 2 and mwords[1].upper() in ("STILL", "UNTIL"):
+        st = Step.new(T.WAIT_STILL)
+        for k, v in opts.items():
+            if k == "region":
+                _region(v, st.params)
+            elif k == "quiet":
+                st.params["quiet_ms"] = max(50, _duration_ms(v))
+            elif k == "timeout":
+                st.params["timeout"] = _duration_ms(v)
+            elif k == "sensitivity":
+                st.params["sensitivity"] = max(0, min(100, _float(v, "percentage")))
+            else:
+                raise DslError(f"Unknown option '{k}'")
+        return st
     if kw == "WAIT":
         if len(mwords) >= 2 and mwords[1].upper() == "RANDOM":
             nums = re.findall(r"\d+", main)
@@ -813,7 +990,8 @@ def parse_line(body: str) -> Step:
         m = re.match(r"^(?:FIND|SEARCH)\s+(?:FOR\s+)?(IMAGE|TEXT)\s+", main, re.I)
         if not m:
             raise DslError('Syntax: FIND IMAGE "file.png" [options]  or  FIND TEXT "words" [options]')
-        extra = ("then", "offset", "random", "timeout", "onfail", "hover")
+        extra = ("then", "offset", "random", "timeout", "onfail", "hover", "settle", "verify", "verifytol",
+                 "verifywait", "retries")
         if m.group(1).upper() == "TEXT":
             st = Step.new(T.FIND_TEXT, text=_string(main, "text to find"))
             _apply_text_opts(opts, st.params, extra_ok=extra)
@@ -905,10 +1083,17 @@ MOUSE        MOVE (x, y) [Duration: 200]
 KEYBOARD     KEY PRESS "e" [Hold: 50]   KEY DOWN "shift"   KEY UP "shift"   KEY PRESS "ctrl+c"
              TYPE "hello {$count}" [Interval: 20]
 TIMING       WAIT 1500                 WAIT RANDOM 500 1500
+             WAIT STILL [Region: (x,y,w,h), Quiet: 300ms, Timeout: 5s]   until nothing moves there ($found = 1)
 LOGIC        LABEL : roam_loop         GOTO : roam_loop
              SET $count = $count + 1   SET $name = "Bob"   SET $ok = true
              IF $count >= 5  ...  ELSE  ...  ENDIF
              REPEAT 10 ... END REPEAT  REPEAT INFINITE ... BREAK ... END REPEAT
+SUBROUTINES  SUB cast_card ... RETURN ... END SUB      runs only when called; labels inside are fine
+             CALL cast_card ($win = "Storm", $card = "tempest.png")   sets the variables, runs it, comes back
+             use them in names: FIND IMAGE "{$card}" [Region: Window "{$win}"]   FOCUS WINDOW "{$win}"
+TRIGGERS     WHEN TEXT FOUND "RETURN" [Region: Window "Storm", Every: 2s, After: Resume] ... END WHEN
+             WHEN IMAGE FOUND "disconnect.png" [After: Stop | Restart | Goto label, Cooldown: 5s] ... END WHEN
+             checked in the background while the macro runs, wherever it is; CLICK MATCH clicks what it found
 PIXEL        IF PIXEL AT (x, y) MATCHES #FF8800 [Tol: 10%]     IF PIXEL AT (x, y) NOT MATCHES ...
 IMAGE        IF IMAGE FOUND "enemy.png" [Mask: Diamond, Scale: 0.50-1.50, Tol: 20%, Region: (100,200,400,400)]
              IF IMAGE NOT FOUND "x.png" [Region: Monitor 2]
@@ -920,6 +1105,9 @@ IMAGE        IF IMAGE FOUND "enemy.png" [Mask: Diamond, Scale: 0.50-1.50, Tol: 2
              Timeout: how long to keep looking (default 120s; 10s, 2.5s, 5000ms, Once = no waiting)
              Hover: 150ms (rest on it before clicking)   OnFail: Continue|Stop|Goto label|Click (x, y)
              Also: ("look2.png", "look3.png")  extra looks, tried when the main image isn't found (from training)
+             Verify: Gone | Changed | Gone "pass.png" | Appears "ok.png"  [VerifyWait: 600ms, Retries: 2,
+                     VerifyTol: 45%]  check the click worked, click again if not ($verified = 1 / 0)
+             Settle: 300ms   after moving onto it, wait until it stops moving (zooming cards) before clicking
 TEXT (OCR)   FIND TEXT "LOGAN" [Then: Click Left, Timeout: 30s, OnFail: Goto retry]
              IF TEXT FOUND "Victory" [Region: (0,0,800,200)]     IF TEXT NOT FOUND "Loading"
              options: Region: ...  Case: yes  Whole: no (also inside longer words)  Similar: 90%

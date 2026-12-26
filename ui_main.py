@@ -27,12 +27,13 @@ import vision
 from dsl import DSL_HELP, describe, parse_script, step_to_line, to_script
 from engine import PlaybackEngine
 from hotkeys import HotkeyManager, parse_combo
-from models import (APP_NAME, APP_VERSION, IF_TYPES, IMAGE_TYPES, NO_DIALOG_TYPES, OPENERS, STEP_INFO, Macro, Step,
+from models import (APP_NAME, APP_VERSION, CLOSER_OF, IF_TYPES, IMAGE_TYPES, NO_DIALOG_TYPES, OPENERS, STEP_INFO, Macro, Step,
                     T, analyze, mask_name_for, steps_from_json, steps_to_json)
 from recorder import Recorder
 from settings import HOTKEY_LABELS, Settings
 from snipper import ScreenMapper, exclude_from_capture, flash_match
 from theme import ACCENT, BORDER, GREEN, MUTED, RED, YELLOW, step_icon, tool_icon
+import snapshots
 from ui_train import TrainingBadge
 from ui_dialogs import AutoFindDialog, CountdownDialog, SettingsDialog, StepDialog, WindowsDialog
 
@@ -73,7 +74,8 @@ MENU_MOUSE = [("Mouse click", T.MOUSE, {"action": "click"}), ("Double click", T.
               ("Click found image", T.CLICK_MATCH, {})]
 MENU_KEY = [("Key press", T.KEY, {"action": "press"}), ("Key down", T.KEY, {"action": "down"}),
             ("Key up", T.KEY, {"action": "up"}), None, ("Type text", T.TYPE, {})]
-MENU_WAIT = [("Wait", T.WAIT, {}), ("Random wait", T.RANDOM_WAIT, {})]
+MENU_WAIT = [("Wait", T.WAIT, {}), ("Random wait", T.RANDOM_WAIT, {}), None,
+             ("Wait until the screen is still", T.WAIT_STILL, {})]
 MENU_IMAGE = [("Search for image (find + click)", T.FIND_IMAGE, {}), ("If image found", T.IF_IMAGE, {}),
               ("If image NOT found", T.IF_IMAGE, {"negate": True}), None,
               ("If pixel color", T.IF_PIXEL, {}), None,
@@ -83,7 +85,11 @@ MENU_IMAGE = [("Search for image (find + click)", T.FIND_IMAGE, {}), ("If image 
               ("Read text into a variable (OCR)", T.READ_TEXT, {"numbers": False})]
 MENU_LOGIC = [("If variable", T.IF_VAR, {}), ("Else", T.ELSE, {}), ("End if", T.ENDIF, {}), None,
               ("Repeat", T.REPEAT, {}), ("End repeat", T.END_REPEAT, {}), ("Break loop", T.BREAK, {}), None,
-              ("Label", T.LABEL, {}), ("Goto label", T.GOTO, {}), ("Set variable", T.SET_VAR, {})]
+              ("Label", T.LABEL, {}), ("Goto label", T.GOTO, {}), ("Set variable", T.SET_VAR, {}), None,
+              ("Subroutine (SUB … END SUB)", T.SUB, {}), ("Call subroutine", T.CALL, {}),
+              ("Return from subroutine", T.RETURN, {}), None,
+              ("Trigger: whenever an image appears", T.WHEN_IMAGE, {}),
+              ("Trigger: whenever text appears (OCR)", T.WHEN_TEXT, {})]
 MENU_MISC = [("Focus window", T.FOCUS_WINDOW, {}), None,
              ("Comment", T.COMMENT, {}), ("Log message", T.LOG, {}), ("Stop macro", T.STOP, {})]
 ALL_MENUS = [("Mouse", "mouse", MENU_MOUSE), ("Text/Key", "key", MENU_KEY), ("Wait", "wait", MENU_WAIT),
@@ -200,7 +206,7 @@ class StepModel(QAbstractTableModel):
                 return QColor(MUTED)
             if s.type == T.COMMENT:
                 return QColor("#7f8b99")
-            if c == 1 and s.type in OPENERS | {T.ELSE, T.ENDIF, T.END_REPEAT}:
+            if c == 1 and s.type in OPENERS | {T.ELSE, T.ENDIF, T.END_REPEAT, T.END_SUB, T.END_WHEN, T.CALL}:
                 return QColor(STEP_INFO[s.type]["color"])
         elif role == Qt.BackgroundRole:
             if r == self.current:
@@ -1093,6 +1099,17 @@ class MainWindow(QMainWindow):
         pm.addAction(hk(self._act("Pause / resume", self.toggle_pause, icon="pause"), "pause"))
         pm.addAction(hk(self._act("Stop", self.stop_all, icon="stop"), "stop"))
         pm.addSeparator()
+        pm.addAction(self._act("Review failure snapshots…", lambda: self.review_snapshots(), icon="view",
+                               tip="Screenshots and scores of the searches that missed while the macro played"))
+        self.a_snap = pm.addAction("Save failure snapshots while playing")
+        self.a_snap.setCheckable(True)
+        self.a_snap.setChecked(bool(self.settings.get("failure_snapshots", True)))
+        self.a_snap.toggled.connect(lambda on: self._set_setting("failure_snapshots", on))
+        self.a_snap_ask = pm.addAction("Offer the review when the macro stops")
+        self.a_snap_ask.setCheckable(True)
+        self.a_snap_ask.setChecked(bool(self.settings.get("snapshot_review_prompt", True)))
+        self.a_snap_ask.toggled.connect(lambda on: self._set_setting("snapshot_review_prompt", on))
+        pm.addSeparator()
         pm.addAction(hk(self._act("Record", self.toggle_record, icon="record"), "record"))
         pm.addMenu(self.rec_menu)
         pm.addSeparator()
@@ -1499,7 +1516,7 @@ class MainWindow(QMainWindow):
                 return
             step = dlg.result_step()
         rows = self.table.selected_rows()
-        closer = Step.new(T.ENDIF) if typ in IF_TYPES else Step.new(T.END_REPEAT) if typ == T.REPEAT else None
+        closer = Step.new(CLOSER_OF[typ]) if typ in CLOSER_OF else None
         if closer and len(rows) > 1 and rows == list(range(rows[0], rows[-1] + 1)):
             # wrap the selected block
             self.push_undo()
@@ -1553,6 +1570,14 @@ class MainWindow(QMainWindow):
                 out.add(st.rep_end[r])
             elif r in st.end_rep:
                 out.add(st.end_rep[r])
+            elif r in st.sub_end:
+                out.add(st.sub_end[r])
+            elif r in st.when_end:
+                out.add(st.when_end[r])
+            elif self.macro.steps[r].type in (T.END_SUB, T.END_WHEN):
+                for o, end in list(st.sub_end.items()) + list(st.when_end.items()):
+                    if end == r:
+                        out.add(o)
             elif self.macro.steps[r].type == T.ENDIF:
                 for o, (e, end) in st.if_map.items():
                     if end == r:
@@ -1678,6 +1703,12 @@ class MainWindow(QMainWindow):
                 m.addAction(tool_icon("pick", 18), "Auto-Find on screen…", lambda: self.auto_find_row(r))
             if trainer.is_trainable(s):
                 m.addAction(tool_icon("train", 18), "Train this step…", lambda: self.start_training(r))
+            sel = self.table.selected_rows()
+            if s.type == T.LABEL and len(sel) <= 1:
+                m.addAction(step_icon(T.SUB), "Turn into a subroutine…", lambda: self.make_subroutine(r))
+            elif len(sel) > 1:
+                m.addAction(step_icon(T.SUB), "Turn selected steps into a subroutine…",
+                            lambda rows=sel: self.make_subroutine(rows[0], rows[-1]))
             m.addSeparator()
         ins = m.addMenu("Insert")
         for label, icon, items in ALL_MENUS:
@@ -2062,9 +2093,12 @@ class MainWindow(QMainWindow):
             self.table.select_rows([i])
             QMessageBox.warning(self, "Macro has problems", f"Line {i + 1}: {msg}\n\nFix it before playing.")
             return
+        self.snap_session = None
+        if test_index is None and self.settings.get("failure_snapshots", True):
+            self.snap_session = snapshots.SnapshotSession(self.macro.name, self.macro.path)
         eng = PlaybackEngine(self.macro.steps, self.macro.assets_dir, self.settings.snapshot(), start=start,
                              speed=self.speed.value(), loops=self.loops.value() if test_index is None else 1,
-                             step_mode=step_mode, test_index=test_index)
+                             step_mode=step_mode, test_index=test_index, snapshots=self.snap_session)
         eng.line_changed.connect(self._on_line)
         eng.log.connect(self.log_message)
         eng.variables_changed.connect(self._on_vars)
@@ -2219,8 +2253,18 @@ class MainWindow(QMainWindow):
             self.showNormal()
             self.activateWindow()
         full, self._full_run = self._full_run, False
+        sess, self.snap_session = getattr(self, "snap_session", None), None
+        if sess is not None:
+            sess.close()
+            if sess.total:
+                n_steps = len(sess.counts)
+                self.log_message("warn", f"📷 {sess.total} search{'es' if sess.total != 1 else ''} missed on "
+                                         f"{n_steps} step{'s' if n_steps != 1 else ''} – snapshots saved "
+                                         "(Playback » Review failure snapshots)")
         if full and self.after_action != "none" and (reason == "Finished" or self.after_on_stop):
             QTimer.singleShot(0, lambda a=self.after_action: self._after_playback(a))
+        elif sess is not None and sess.total and self.settings.get("snapshot_review_prompt", True):
+            QTimer.singleShot(200, lambda d=sess.dir, n=sess.total: self._offer_snapshot_review(d, n))
 
     # ------------------------------------------------------------ recording
     def toggle_record(self):
@@ -2298,6 +2342,79 @@ class MainWindow(QMainWindow):
         if converted:
             msg += f" ({converted} click{'s' if converted != 1 else ''} turned into searches)"
         self.log_message("ok", msg)
+
+    # ------------------------------------------------------------ failure snapshots
+    def _set_setting(self, key, value):
+        self.settings[key] = value
+        try:
+            self.settings.save()
+        except Exception:
+            pass
+
+    def _offer_snapshot_review(self, folder, n):
+        if self.state != "idle":
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Failure snapshots")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"<b>{n} search{'es' if n != 1 else ''} missed while the macro played.</b>")
+        box.setInformativeText("Each one was saved with its screenshot and scores. Look at them now and say "
+                               "whether they should have matched? (You can also do it later: Playback » Review "
+                               "failure snapshots.)")
+        now = box.addButton("Review now", QMessageBox.AcceptRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        never = box.addButton("Don't ask again", QMessageBox.DestructiveRole)
+        box.exec()
+        if box.clickedButton() is now:
+            self.review_snapshots(folder)
+        elif box.clickedButton() is never:
+            self.a_snap_ask.setChecked(False)
+
+    def review_snapshots(self, folder=None):
+        if self.state != "idle":
+            return
+        from ui_snapshots import SnapshotReviewDialog
+        SnapshotReviewDialog(self.macro, self.settings, self, folder, find_step=self._find_snapshot_step,
+                             apply_fn=self._apply_trained).exec()
+
+    def _find_snapshot_step(self, rec) -> int | None:
+        """The macro step a snapshot came from (it may have moved since)."""
+        steps = self.macro.steps
+        key = "text" if rec.get("type") in (T.FIND_TEXT, T.IF_TEXT, T.WHEN_TEXT) else "template"
+        want = rec.get("params", {}).get(key)
+        i = int(rec.get("step", -1))
+
+        def same(s):
+            v = s.params.get(key)
+            return s.type == rec.get("type") and (v == want or "{$" in str(v))
+        if 0 <= i < len(steps) and same(steps[i]):
+            return i
+        hits = [k for k, s in enumerate(steps) if same(s)]
+        return min(hits, key=lambda k: abs(k - i)) if hits else None
+
+    def _apply_trained(self, row, params, labels) -> str | None:
+        if self.state != "idle" or not (0 <= row < len(self.macro.steps)):
+            return "The macro is busy - try again when it has stopped."
+        self.push_undo()
+        self.macro.steps[row].params = params
+        self.model_changed(select=[row])
+        self.log_message("ok", f"✦ Step {row + 1} improved from failure snapshots: " + " · ".join(labels))
+        return None
+
+    # ------------------------------------------------------------ subroutines
+    def make_subroutine(self, row: int, last: int | None = None):
+        """Turn the steps below a label (or a selection) into SUB ... END SUB."""
+        if self.state != "idle" or self._is_code_tab():
+            return
+        from ui_dialogs import MakeSubDialog
+        dlg = MakeSubDialog(self.macro.steps, row, last, self)
+        if not dlg.exec():
+            return
+        new, sel = dlg.result()
+        self.push_undo()
+        self.macro.steps = new
+        self.model_changed(select=[sel])
+        self.log_message("ok", dlg.summary)
 
     # ------------------------------------------------------------ training
     def start_training(self, row: int):

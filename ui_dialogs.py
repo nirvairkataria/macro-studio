@@ -21,7 +21,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
 
 import vision
 from hotkeys import COMMON_KEYS, normalize_key
-from models import (COMPARE_OPS, FIND_THEN, IF_TYPES, SHAPE_NAMES, STEP_INFO, Step, T, fmt_ms,
+from models import (COMPARE_OPS, FIND_THEN, IF_TYPES, IMAGE_TYPES, SHAPE_NAMES, STEP_INFO, WHEN_TYPES, Step, T, fmt_ms,
+                    call_args_text, parse_call_args,
                     mask_name_for)
 from settings import HOTKEY_LABELS
 from snipper import (HighlightOverlay, PointMarker, SnipSession, bgr_to_qimage, exclude_from_capture, flash_match,
@@ -690,7 +691,105 @@ def build_find_actions(ed, p, ctx) -> QGroupBox:
     al.addWidget(ed.fail_pt, 5, 1, 1, 3)
     al.addWidget(QLabel("Hover first"), 6, 0)
     al.addWidget(ed.hover, 6, 1)
-    return abox
+    ed.settle = spin(0, 3000, int(p.get("settle_ms", 0) or 0), " ms", 50)
+    ed.settle.setSpecialValueText("no")
+    ed.settle.setToolTip("After moving onto it, wait until it stops moving (a card zooming in on hover) for this "
+                         "long before clicking - at most 2 s. 250-400 ms works well.")
+    al.addWidget(QLabel("Wait till still"), 7, 0)
+    al.addWidget(ed.settle, 7, 1)
+    al.addWidget(hint("before clicking (zooming cards, sliding menus)"), 7, 2, 1, 2)
+    wrap = QWidget()
+    wl = QVBoxLayout(wrap)
+    wl.setContentsMargins(0, 0, 0, 0)
+    wl.addWidget(abox)
+    wl.addWidget(build_verify_box(ed, p, ctx))
+    return wrap
+
+
+def macro_images(ctx) -> list[str]:
+    """Images the macro already uses (or has in its folder), for picking one by name."""
+    m = ctx.get("macro")
+    out = []
+    if m is None:
+        return out
+    for s in m.steps:
+        t = s.params.get("template") if s.type in IMAGE_TYPES else None
+        for n in [t, s.params.get("verify_image")] + list(s.params.get("alt_templates") or []):
+            if n and "{$" not in n and n not in out:
+                out.append(n)
+    try:
+        for f in sorted(os.listdir(m.assets_dir)):
+            if f.lower().endswith(".png") and not f.lower().endswith("_mask.png") and f not in out:
+                out.append(f)
+    except OSError:
+        pass
+    return out
+
+
+def build_verify_box(ed, p, ctx) -> QGroupBox:
+    """'Check the click worked' (Verify) options for Search for image / text."""
+    box = QGroupBox("Check the click worked")
+    g = QGridLayout(box)
+    ed.verify = QComboBox()
+    for v, t in [("none", "Don't check"), ("gone", "It disappears (card played, button gone)"),
+                 ("changed", "The spot changes"), ("image_gone", "Another image disappears…"),
+                 ("image_appears", "Another image appears…")]:
+        ed.verify.addItem(t, v)
+    ed.verify.setCurrentIndex(max(0, ed.verify.findData(p.get("verify", "none"))))
+    ed.verify_img = QComboBox()
+    ed.verify_img.setEditable(True)
+    ed.verify_img.addItems(macro_images(ctx))
+    ed.verify_img.setCurrentText(p.get("verify_image", ""))
+    ed.verify_img.lineEdit().setPlaceholderText("image file, e.g. pass_button.png")
+    cap = QPushButton(shape_icon("rect"), " Capture…")
+    cap.setToolTip("Draw around the image to check for (e.g. the Pass button)")
+
+    def capture():
+        sess = SnipSession("rect", ed)
+
+        def done(res):
+            m = ctx.get("macro")
+            if not res or "image" not in res or m is None:
+                return
+            name = m.unique_asset_name("verify")
+            vision.save_template(m.assets_dir, name, res["image"], res.get("mask"))
+            ed.verify_img.setCurrentText(name)
+        sess.finished.connect(done)
+        sess.start()
+        ed._verify_sess = sess
+    cap.clicked.connect(capture)
+    ed.verify_tol = spin(0, 100, int(p.get("verify_tol", 20)), " %")
+    ed.verify_tol.setToolTip("Tolerance for that image (like the step's own tolerance)")
+    ed.verify_wait = spin(0, 10000, int(p.get("verify_wait", 600)), " ms", 50)
+    ed.verify_wait.setToolTip("How long after the click to look")
+    ed.retries = spin(0, 20, int(p.get("retries", 2)), " more times")
+    ed.retries.setToolTip("If it didn't work: find it again and click again, up to this many times. If it still "
+                          "didn't work, the 'If not found' choice above is used ($verified = 0).")
+    g.addWidget(QLabel("After clicking"), 0, 0)
+    g.addWidget(ed.verify, 0, 1, 1, 3)
+    g.addWidget(QLabel("Image"), 1, 0)
+    g.addWidget(ed.verify_img, 1, 1, 1, 2)
+    g.addWidget(cap, 1, 3)
+    g.addWidget(QLabel("Tolerance"), 2, 0)
+    g.addWidget(ed.verify_tol, 2, 1)
+    g.addWidget(QLabel("Check after"), 3, 0)
+    g.addWidget(ed.verify_wait, 3, 1)
+    g.addWidget(QLabel("If not, click again"), 3, 2)
+    g.addWidget(ed.retries, 3, 3)
+    g.addWidget(hint("If it still hasn't worked, it counts as 'not found' (stop / goto / continue above). "
+                     "$verified tells you: 1 = worked, 0 = didn't."), 4, 0, 1, 4)
+    img_rows = [g.itemAtPosition(1, c).widget() for c in (0, 1, 3)] + [g.itemAtPosition(2, c).widget() for c in (0, 1)]
+    other = [g.itemAtPosition(3, c).widget() for c in range(4)] + [g.itemAtPosition(4, 0).widget()]
+
+    def upd():
+        v = ed.verify.currentData()
+        for w in img_rows:
+            w.setVisible(v in ("image_gone", "image_appears"))
+        for w in other:
+            w.setVisible(v != "none")
+    ed.verify.currentIndexChanged.connect(upd)
+    upd()
+    return box
 
 
 def find_action_params(ed) -> dict:
@@ -698,7 +797,59 @@ def find_action_params(ed) -> dict:
                 random=ed.rnd.value(), timeout=int(round(ed.timeout.value() * 1000)),
                 on_fail=ed.onfail.currentData(),
                 fail_label=ed.fail_label.currentText().strip(), hover_ms=ed.hover.value(),
-                fail_x=ed.fail_pt.x.value(), fail_y=ed.fail_pt.y.value())
+                fail_x=ed.fail_pt.x.value(), fail_y=ed.fail_pt.y.value(), settle_ms=ed.settle.value(),
+                verify=ed.verify.currentData(), verify_image=ed.verify_img.currentText().strip(),
+                verify_tol=ed.verify_tol.value(), verify_wait=ed.verify_wait.value(), retries=ed.retries.value())
+
+
+def find_action_problem(ed) -> str | None:
+    if ed.onfail.currentData() == "goto" and not ed.fail_label.currentText().strip():
+        return "Choose the label to jump to when it is not found."
+    if ed.verify.currentData() in ("image_gone", "image_appears") and not ed.verify_img.currentText().strip():
+        return "Choose (or capture) the image that shows the click worked."
+    return None
+
+
+def build_when_box(ed, p, ctx) -> QGroupBox:
+    """Trigger options for 'Whenever image / text appears'."""
+    box = QGroupBox("Trigger")
+    g = QGridLayout(box)
+    ed.cond = QComboBox()
+    ed.cond.addItems(["Whenever it APPEARS", "Whenever it DISAPPEARS"])
+    ed.cond.setCurrentIndex(1 if p.get("negate") else 0)
+    ed.every = dspin(0.2, 600, int(p.get("every_ms", 2000) or 2000) / 1000.0, 0.5, 1, " s")
+    ed.every.setToolTip("How often to look (in the background, while the macro keeps running)")
+    ed.after = QComboBox()
+    for v, t in [("resume", "Carry on where the macro was"), ("restart", "Start the macro again from the top"),
+                 ("goto", "Go to label…"), ("stop", "Stop the macro")]:
+        ed.after.addItem(t, v)
+    ed.after.setCurrentIndex(max(0, ed.after.findData(p.get("after", "resume"))))
+    ed.after_label = QComboBox()
+    ed.after_label.setEditable(True)
+    ed.after_label.addItems(sorted(ctx.get("labels", [])))
+    ed.after_label.setCurrentText(p.get("after_label", ""))
+    ed.cooldown = dspin(0, 3600, int(p.get("cooldown_ms", 3000) or 0) / 1000.0, 1, 1, " s")
+    ed.cooldown.setToolTip("After it has fired, don't fire again for this long (gives the game time to react)")
+    ed.after.currentIndexChanged.connect(lambda: ed.after_label.setEnabled(ed.after.currentData() == "goto"))
+    ed.after_label.setEnabled(ed.after.currentData() == "goto")
+    g.addWidget(ed.cond, 0, 0, 1, 2)
+    g.addWidget(QLabel("Check every"), 0, 2)
+    g.addWidget(ed.every, 0, 3)
+    g.addWidget(QLabel("Afterwards"), 1, 0)
+    g.addWidget(ed.after, 1, 1, 1, 2)
+    g.addWidget(ed.after_label, 1, 3)
+    g.addWidget(QLabel("Don't fire again for"), 2, 0)
+    g.addWidget(ed.cooldown, 2, 1)
+    g.addWidget(hint("Watched in the background the whole time the macro runs, wherever it is - also inside "
+                     "loops and long waits. When it's seen, the steps up to END WHEN run straight away (between "
+                     "steps or during a wait); 'Click found image' clicks what it found."), 3, 0, 1, 4)
+    return box
+
+
+def when_params(ed) -> dict:
+    return dict(negate=ed.cond.currentIndex() == 1, every_ms=int(round(ed.every.value() * 1000)),
+                after=ed.after.currentData(), after_label=ed.after_label.currentText().strip(),
+                cooldown_ms=int(round(ed.cooldown.value() * 1000)))
 
 
 class RegionBox(QGroupBox):
@@ -978,6 +1129,8 @@ class ImageEditor(Editor):
             cl.addWidget(hint("Steps until ELSE / ENDIF run when the condition is true. Afterwards use "
                               "'Click found image' to click it."), 1)
             root.addWidget(cbox)
+        elif step.type in WHEN_TYPES:
+            root.addWidget(build_when_box(self, p, ctx))
         else:
             abox = build_find_actions(self, p, ctx)
             root.addWidget(abox)
@@ -1154,9 +1307,10 @@ class ImageEditor(Editor):
             return "Scale maximum must be ≥ minimum."
         if self.region.r_reg.isChecked() and (self.region.rw.value() <= 0 or self.region.rh.value() <= 0):
             return "Draw the custom search region (it has zero size)."
-        if self.step.type == T.FIND_IMAGE and self.onfail.currentData() == "goto" \
-                and not self.fail_label.currentText().strip():
-            return "Choose the label to jump to when the image is not found."
+        if self.step.type == T.FIND_IMAGE:
+            return find_action_problem(self)
+        if self.step.type in WHEN_TYPES and self.after.currentData() == "goto" and not self.after_label.currentText().strip():
+            return "Choose the label to go to after the trigger."
 
     def _set_alt_label(self, alts):
         self.alt_lbl.setText(f"<b>+{len(alts)} extra look{'s' if len(alts) != 1 else ''}</b> also accepted "
@@ -1178,6 +1332,8 @@ class ImageEditor(Editor):
         self.region.apply(p)
         if self.step.type == T.IF_IMAGE:
             p["negate"] = self.cond.currentIndex() == 1
+        elif self.step.type in WHEN_TYPES:
+            p.update(when_params(self))
         else:
             p.update(find_action_params(self))
         return p
@@ -1543,6 +1699,8 @@ class TextEditor(Editor):
         root.addWidget(self.region)
         if step.type == T.FIND_TEXT:
             root.addWidget(build_find_actions(self, p, ctx))
+        elif step.type in WHEN_TYPES:
+            root.addWidget(build_when_box(self, p, ctx))
         trow = QHBoxLayout()
         tb = QPushButton(tool_icon("test", 18), "  Test")
         tb.setObjectName("Primary")
@@ -1582,9 +1740,10 @@ class TextEditor(Editor):
             return "Enter the text to look for."
         if self.region.r_reg.isChecked() and (self.region.rw.value() <= 0 or self.region.rh.value() <= 0):
             return "Draw the custom region (it has zero size)."
-        if self.step.type == T.FIND_TEXT and self.onfail.currentData() == "goto" \
-                and not self.fail_label.currentText().strip():
-            return "Choose the label to jump to when the text is not found."
+        if self.step.type == T.FIND_TEXT:
+            return find_action_problem(self)
+        if self.step.type in WHEN_TYPES and self.after.currentData() == "goto" and not self.after_label.currentText().strip():
+            return "Choose the label to go to after the trigger."
 
     def params(self):
         p = self.p
@@ -1595,6 +1754,8 @@ class TextEditor(Editor):
         self.region.apply(p)
         if self.step.type == T.IF_TEXT:
             p["negate"] = self.cond.currentIndex() == 1
+        elif self.step.type in WHEN_TYPES:
+            p.update(when_params(self))
         else:
             p.update(find_action_params(self))
         return p
@@ -2247,6 +2408,284 @@ def models_window_names(ctx) -> list[str]:
     return window_names(m.steps) if m is not None else []
 
 
+def macro_subs(ctx) -> list[str]:
+    m = ctx.get("macro")
+    return [str(s.params.get("name", "")) for s in (m.steps if m is not None else [])
+            if s.type == T.SUB and s.params.get("name")]
+
+
+class SubEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.name = QLineEdit(self.p.get("name", ""))
+        self.name.setPlaceholderText("e.g. cast_card")
+        self.form.addRow("Subroutine name", self.name)
+        self.form.addRow("", hint("The steps until END SUB only run when a 'Call subroutine' step calls them; then "
+                                  "the macro comes back to the step after the CALL. Labels and GOTO work inside it; "
+                                  "a GOTO to a label outside leaves the subroutine. RETURN leaves it early.\n"
+                                  "Values passed by the CALL are ordinary variables - use them in names as {$card} "
+                                  "or Window \"{$win}\"."))
+
+    def validate(self):
+        t = self.name.text().strip()
+        if not re.fullmatch(r"[A-Za-z_][\w\-]*", t):
+            return "Subroutine names start with a letter and use letters, digits, _ and - (no spaces)."
+
+    def params(self):
+        self.p["name"] = self.name.text().strip()
+        return self.p
+
+
+class CallEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent)
+        self.name = QComboBox()
+        self.name.setEditable(True)
+        self.name.addItems(macro_subs(ctx))
+        self.name.setCurrentText(self.p.get("name", "") or (self.name.itemText(0) if self.name.count() else ""))
+        self.args = QLineEdit(call_args_text(self.p.get("args")))
+        self.args.setPlaceholderText('optional, e.g.  $win = "Storm", $card = "tempest.png"')
+        self.form.addRow("Subroutine", self.name)
+        self.form.addRow("Set first", self.args)
+        self.form.addRow("", hint("Sets those variables, runs the subroutine, then carries on with the next step. "
+                                  "Values are expressions: \"text\" in quotes, numbers, or $other + 1."))
+
+    def validate(self):
+        if not self.name.currentText().strip():
+            return "Choose the subroutine to call."
+        try:
+            parse_call_args(self.args.text())
+        except ValueError as e:
+            return str(e)
+
+    def params(self):
+        self.p["name"] = self.name.currentText().strip()
+        self.p["args"] = parse_call_args(self.args.text())
+        return self.p
+
+
+class WaitStillEditor(Editor):
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent, use_form=False)
+        p = self.p
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        self.region = RegionBox(self, p, "Watch this area", tip="Draw around what moves (a card, a menu, an "
+                                                                "animation). Smaller = more precise.")
+        root.addWidget(self.region)
+        box = QGroupBox("Until")
+        f = QFormLayout(box)
+        self.quiet = spin(50, 60000, int(p.get("quiet_ms", 300)), " ms", 50)
+        self.timeout = dspin(0, 600, int(p.get("timeout", 5000) or 0) / 1000.0, 0.5, 1, " s")
+        self.sens = dspin(0, 50, float(p.get("sensitivity", 2)), 0.5, 1, " %")
+        self.sens.setToolTip("How much of the area may still flicker (sparkles, a blinking cursor) and count as "
+                             "still")
+        f.addRow("Nothing changes for", self.quiet)
+        f.addRow("Give up after", self.timeout)
+        f.addRow("Ignore flicker up to", self.sens)
+        f.addRow("", hint("Waits only as long as needed - faster and more reliable than a fixed WAIT. $found = 1 "
+                          "when it went still, 0 if it was still moving when it gave up."))
+        root.addWidget(box)
+        root.addStretch(1)
+
+    def validate(self):
+        if self.region.r_reg.isChecked() and (self.region.rw.value() <= 0 or self.region.rh.value() <= 0):
+            return "Draw the area to watch."
+
+    def params(self):
+        self.region.apply(self.p)
+        self.p.update(quiet_ms=self.quiet.value(), timeout=int(round(self.timeout.value() * 1000)),
+                      sensitivity=round(self.sens.value(), 1))
+        return self.p
+
+
+class MakeSubDialog(QDialog):
+    """Turn the steps under a label (or a selection) into a subroutine."""
+
+    def __init__(self, steps, row: int, last: int | None = None, parent=None):
+        super().__init__(parent)
+        from models import analyze
+        self.steps, self.row, self.sel_last = steps, row, last
+        self.st = analyze(steps)
+        self.label_mode = last is None and steps[row].type == T.LABEL
+        self.label = str(steps[row].params.get("name", "")) if self.label_mode else ""
+        self.setWindowTitle("Turn into a subroutine")
+        self.setMinimumWidth(560)
+        v = QVBoxLayout(self)
+        f = QFormLayout()
+        taken = {str(s.params.get("name", "")) for s in steps if s.type == T.SUB}
+        base = re.sub(r"[^\w\-]", "_", self.label) or "sub"
+        name, k = base, 2
+        while name in taken:
+            name, k = f"{base}_{k}", k + 1
+        self.name = QLineEdit(name)
+        f.addRow("Subroutine name", self.name)
+        v.addLayout(f)
+        self.r_next = QRadioButton()
+        self.r_end = QRadioButton()
+        self.r_line = QRadioButton("Up to line")
+        self.line = spin(row + 1, len(steps), row + 1)
+        if self.label_mode:
+            box = QGroupBox(f"Which steps (from LABEL : {self.label}, line {row + 1})")
+            g = QGridLayout(box)
+            nxt = self._next_stop()
+            self.next_end = nxt - 1
+            self.r_next.setText(f"Up to the next label (line {nxt + 1})" if nxt < len(steps) else
+                                "Up to the next label (there is none - the rest of the macro)")
+            self.end_end = self._end_stop() - 1
+            self.r_end.setText(f"Up to the end of the macro (line {self.end_end + 1})")
+            self.line.setValue(self.next_end + 1)
+            self.r_next.setChecked(True)
+            g.addWidget(self.r_next, 0, 0, 1, 2)
+            g.addWidget(self.r_end, 1, 0, 1, 2)
+            g.addWidget(self.r_line, 2, 0)
+            g.addWidget(self.line, 2, 1)
+            for r in (self.r_next, self.r_end, self.r_line):
+                r.toggled.connect(self._upd)
+            self.line.valueChanged.connect(lambda _: (self.r_line.setChecked(True), self._upd()))
+            v.addWidget(box)
+        gotos = self._gotos_outside(row, self.next_end if self.label_mode else last)
+        self.keep_call = QCheckBox("Put a CALL where the steps were, so the macro still runs them there")
+        self.keep_call.setChecked(True)
+        self.fix_gotos = QCheckBox()
+        self.fix_gotos.setChecked(True)
+        self.fix_gotos.setToolTip("A CALL runs the subroutine and then comes back to the step after it. A GOTO "
+                                  "inside the subroutine to a label outside it still jumps there (leaving it).")
+        self.fix_gotos.setVisible(self.label_mode)
+        self.to_end = QCheckBox("Move the subroutine to the end of the macro")
+        for w in (self.keep_call, self.fix_gotos, self.to_end):
+            v.addWidget(w)
+            w.toggled.connect(self._upd)
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        v.addWidget(self.info)
+        v.addWidget(hint("Subroutines are like labels, but tidier: they only run when called and then come back. "
+                         "Labels and GOTO keep working inside them. Undo reverts this."))
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok = bb.button(QDialogButtonBox.Ok)
+        self.ok.setText("Make subroutine")
+        bb.accepted.connect(self._accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self._upd()
+
+    def _top_level(self, i):
+        return self.st.owner[i] is None
+
+    def _next_stop(self) -> int:
+        d = self.st.depth[self.row]
+        for i in range(self.row + 1, len(self.steps)):
+            t = self.steps[i].type
+            if t in (T.LABEL, T.SUB) or t in WHEN_TYPES:
+                if self.st.depth[i] <= d:
+                    return i
+            if self.st.depth[i] < d:
+                return i
+        return len(self.steps)
+
+    def _end_stop(self) -> int:
+        """The end of the macro, before any subroutines / triggers that sit at the bottom."""
+        end = len(self.steps)
+        for i in range(self.row + 1, len(self.steps)):
+            if self.steps[i].type == T.SUB or self.steps[i].type in WHEN_TYPES:
+                return i
+        return end
+
+    def _range(self):
+        if not self.label_mode:
+            return self.row, self.sel_last
+        if self.r_end.isChecked():
+            return self.row, self.end_end
+        if self.r_line.isChecked():
+            return self.row, self.line.value() - 1
+        return self.row, self.next_end
+
+    def _gotos_outside(self, a, b):
+        if not self.label:
+            return [], []
+        g, f = [], []
+        for i, s in enumerate(self.steps):
+            if a <= i <= b:
+                continue
+            if s.type == T.GOTO and str(s.params.get("name", "")).strip() == self.label:
+                g.append(i)
+            if s.type in (T.FIND_IMAGE, T.FIND_TEXT) and s.params.get("on_fail") == "goto" \
+                    and str(s.params.get("fail_label", "")).strip() == self.label:
+                f.append(i)
+        return g, f
+
+    def _problem(self):
+        from models import block_problems
+        a, b = self._range()
+        if b < a:
+            return "There are no steps to turn into a subroutine."
+        if not self._top_level(a):
+            return "These steps are inside a subroutine or trigger already."
+        if any(self.steps[i].type == T.SUB or self.steps[i].type in WHEN_TYPES for i in range(a, b + 1)):
+            return "The steps contain a subroutine or trigger - subroutines can't be nested."
+        p = block_problems(self.steps[a:b + 1])
+        if p:
+            return f"The steps cut through an IF / REPEAT block ({p}). Choose a range that holds whole blocks."
+        if self.st.depth[a] > 0 and not self.to_end.isChecked():
+            return ("These steps are inside an IF / REPEAT. Tick 'Move the subroutine to the end of the macro' "
+                    "(the CALL stays where they were).")
+        if not re.fullmatch(r"[A-Za-z_][\w\-]*", self.name.text().strip()):
+            return "Subroutine names start with a letter and use letters, digits, _ and - (no spaces)."
+        if self.name.text().strip() in {str(s.params.get("name", "")) for s in self.steps if s.type == T.SUB}:
+            return "There is already a subroutine with that name."
+        return None
+
+    def _upd(self, *_):
+        a, b = self._range()
+        g, f = self._gotos_outside(a, b)
+        self.fix_gotos.setText(f"Change the {len(g)} GOTO : {self.label} elsewhere into CALL {self.name.text().strip()}"
+                               if g else f"(no GOTO : {self.label} elsewhere)")
+        self.fix_gotos.setEnabled(bool(g))
+        prob = self._problem()
+        lines = [f"Lines {a + 1}–{b + 1} ({b - a + 1} step{'s' if b != a else ''}) become the subroutine."]
+        if f:
+            lines.append(f"Note: {len(f)} search step(s) use 'If not found → Goto {self.label}' - that can't "
+                         "be a CALL, so change them afterwards.")
+        if g and not self.fix_gotos.isChecked():
+            lines.append(f"The {len(g)} GOTO : {self.label} outside will show an error until you change them.")
+        if prob:
+            lines.append(f"<span style='color:#ff5c5c'>{prob}</span>")
+        self.info.setText("<br>".join(lines))
+        self.ok.setEnabled(prob is None)
+
+    def _accept(self):
+        if self._problem() is None:
+            self.accept()
+
+    def result(self):
+        """(new steps, index of the SUB line)"""
+        a, b = self._range()
+        name = self.name.text().strip()
+        block = [s.clone() for s in self.steps[a:b + 1]]
+        before = [s.clone() for s in self.steps[:a]]
+        after = [s.clone() for s in self.steps[b + 1:]]
+        changed = 0
+        if self.label_mode and self.fix_gotos.isChecked():
+            for lst in (before, after):
+                for k, s in enumerate(lst):
+                    if s.type == T.GOTO and str(s.params.get("name", "")).strip() == self.label:
+                        lst[k] = Step(T.CALL, {"name": name, "args": []}, s.enabled, s.comment)
+                        changed += 1
+        call = [Step(T.CALL, {"name": name, "args": []})] if self.keep_call.isChecked() else []
+        sub = [Step(T.SUB, {"name": name})] + block + [Step(T.END_SUB, {})]
+        if self.to_end.isChecked():
+            new = before + call + after + sub
+            at = len(before) + len(call) + len(after)
+        else:
+            new = before + call + sub + after
+            at = len(before) + len(call)
+        self.summary = (f"ƒ Subroutine {name}: lines {a + 1}–{b + 1}"
+                        + (", CALL left in their place" if call else "")
+                        + (f", {changed} GOTO turned into CALL" if changed else "")
+                        + (", moved to the end" if self.to_end.isChecked() else ""))
+        return new, at
+
+
 class EmptyEditor(Editor):
     def __init__(self, step, ctx, parent=None):
         super().__init__(step, ctx, parent)
@@ -2259,6 +2698,8 @@ EDITORS = {
     T.SET_VAR: SetVarEditor, T.IF_VAR: IfVarEditor, T.IF_PIXEL: IfPixelEditor, T.IF_IMAGE: ImageEditor,
     T.FIND_IMAGE: ImageEditor, T.IF_TEXT: TextEditor, T.FIND_TEXT: TextEditor, T.REPEAT: RepeatEditor, T.LOG: LogEditor,
     T.COMMENT: CommentEditor, T.FOCUS_WINDOW: FocusWindowEditor, T.READ_TEXT: ReadTextEditor,
+    T.SUB: SubEditor, T.CALL: CallEditor, T.WHEN_IMAGE: ImageEditor, T.WHEN_TEXT: TextEditor,
+    T.WAIT_STILL: WaitStillEditor,
 }
 
 
@@ -2299,8 +2740,9 @@ class StepDialog(QDialog):
         bb.accepted.connect(self._ok)
         bb.rejected.connect(self.reject)
         v.addWidget(bb)
-        self.setMinimumWidth(720 if step.type in (T.IF_IMAGE, T.FIND_IMAGE) else
-                             680 if step.type in (T.IF_TEXT, T.FIND_TEXT, T.READ_TEXT) else 520)
+        self.setMinimumWidth(720 if step.type in IMAGE_TYPES else
+                             680 if step.type in (T.IF_TEXT, T.FIND_TEXT, T.WHEN_TEXT, T.READ_TEXT,
+                                                  T.WAIT_STILL) else 520)
 
     def _ok(self):
         err = self.editor.validate()

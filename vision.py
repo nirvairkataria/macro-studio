@@ -13,7 +13,7 @@ import os
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import cv2
 import mss
@@ -231,6 +231,8 @@ class MatchResult:
     center: tuple | None = None
     matched: str = ""            # text mode: the words that matched
     ocr_text: str = ""           # text mode: everything that was read
+    near: list = field(default_factory=list)   # text mode: TextHit near misses (screen coordinates)
+    color_ok: bool = True
 
     @property
     def cx(self) -> int:
@@ -878,6 +880,7 @@ def _find_one_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_e
         res.confidence, res.scale, res.angle = c.confidence, c.scale, c.angle
         res.overall, res.detail, res.center = c.overall, c.detail, (c.cx, c.cy)
         res.found = c.confidence >= threshold and c.color_ok
+        res.color_ok = c.color_ok
         if c.confidence >= threshold and not c.color_ok:
             res.note = "(colour check failed)"
         elif c.detail is not None and c.overall >= threshold > c.confidence:
@@ -1363,6 +1366,7 @@ def find_text(p: dict, engine: str = "auto", tesseract_cmd: str = "", screenshot
             notes.append(f"{len(hits)} places read as {wanted!r} – using #{idx} (top-left first)")
     elif hits:
         notes.append(f"only {len(hits)} match(es), occurrence #{idx} asked")
+    res.near = [TextHit(n.text, n.similarity, n.conf, n.x + rx, n.y + ry, n.w, n.h) for n in near_all[:6]]
     if near_all:
         shown = ", ".join(f"{n.text!r} {n.similarity * 100:.0f}%" for n in near_all[:4])
         notes.append(f"ignored similar text: {shown}")

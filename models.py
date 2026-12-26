@@ -51,14 +51,30 @@ class T:
     COMMENT = "comment"
     FOCUS_WINDOW = "focus_window"  # bring a named (bound) window to the front
     READ_TEXT = "read_text"      # OCR a small area into a variable (numbers or text)
+    SUB = "sub"                  # SUB name ... END SUB: a subroutine, run with CALL (skipped otherwise)
+    END_SUB = "end_sub"
+    CALL = "call"                # run a subroutine, then come back
+    RETURN = "return"            # leave the subroutine (or trigger) early
+    WHEN_IMAGE = "when_image"    # trigger: WHEN IMAGE FOUND ... END WHEN runs whenever the image appears
+    WHEN_TEXT = "when_text"      # trigger on text (OCR)
+    END_WHEN = "end_when"
+    WAIT_STILL = "wait_still"    # wait until an area of the screen stops changing
 
 
 IF_TYPES = {T.IF_VAR, T.IF_PIXEL, T.IF_IMAGE, T.IF_TEXT}
-IMAGE_TYPES = {T.IF_IMAGE, T.FIND_IMAGE}
-OPENERS = IF_TYPES | {T.REPEAT}
-CLOSERS = {T.ENDIF, T.END_REPEAT}
+WHEN_TYPES = {T.WHEN_IMAGE, T.WHEN_TEXT}
+IMAGE_TYPES = {T.IF_IMAGE, T.FIND_IMAGE, T.WHEN_IMAGE}
+TEXT_TYPES = {T.IF_TEXT, T.FIND_TEXT, T.WHEN_TEXT}
+FIND_TYPES = {T.FIND_IMAGE, T.FIND_TEXT}
+OPENERS = IF_TYPES | {T.REPEAT, T.SUB} | WHEN_TYPES
+CLOSERS = {T.ENDIF, T.END_REPEAT, T.END_SUB, T.END_WHEN}
 # steps that are inserted without opening an edit dialog
-NO_DIALOG_TYPES = {T.ELSE, T.ENDIF, T.END_REPEAT, T.BREAK, T.STOP}
+NO_DIALOG_TYPES = {T.ELSE, T.ENDIF, T.END_REPEAT, T.BREAK, T.STOP, T.END_SUB, T.END_WHEN, T.RETURN}
+# the step that closes each block opener
+CLOSER_OF = {**{t: T.ENDIF for t in IF_TYPES}, T.REPEAT: T.END_REPEAT, T.SUB: T.END_SUB,
+             T.WHEN_IMAGE: T.END_WHEN, T.WHEN_TEXT: T.END_WHEN}
+VERIFY_KINDS = ["none", "gone", "changed", "image_gone", "image_appears"]
+TRIGGER_AFTER = ["resume", "restart", "goto", "stop"]
 
 MOUSE_ACTIONS = ["move", "click", "double", "down", "up", "scroll"]
 MOUSE_BUTTONS = ["left", "right", "middle"]
@@ -96,6 +112,14 @@ STEP_INFO: dict[str, dict] = {
     T.COMMENT:     dict(name="Comment",          cat="Misc",     color="#6b7686", glyph="#"),
     T.FOCUS_WINDOW: dict(name="Focus window",    cat="Window",   color="#4ad0ff", glyph="❐"),
     T.READ_TEXT:   dict(name="Read number / text", cat="Image",  color="#ff6b9a", glyph="№"),
+    T.SUB:         dict(name="Subroutine",       cat="Logic",    color="#8fd16a", glyph="ƒ"),
+    T.END_SUB:     dict(name="End subroutine",   cat="Logic",    color="#8fd16a", glyph="⏎"),
+    T.CALL:        dict(name="Call subroutine",  cat="Logic",    color="#8fd16a", glyph="↳"),
+    T.RETURN:      dict(name="Return",           cat="Logic",    color="#8fd16a", glyph="↩"),
+    T.WHEN_IMAGE:  dict(name="Whenever image appears", cat="Trigger", color="#ff8f5c", glyph="⚡"),
+    T.WHEN_TEXT:   dict(name="Whenever text appears", cat="Trigger", color="#ff8f5c", glyph="⚡"),
+    T.END_WHEN:    dict(name="End trigger",      cat="Trigger",  color="#ff8f5c", glyph="⏎"),
+    T.WAIT_STILL:  dict(name="Wait until still", cat="Wait",     color="#9aa4b2", glyph="≋"),
 }
 
 
@@ -129,6 +153,21 @@ def text_defaults() -> dict:
 
 
 DEFAULT_FIND_TIMEOUT_MS = 120_000   # new "Search for image / text" steps wait up to 2 minutes for the target
+
+
+def find_defaults() -> dict:
+    """'When found / not found' options shared by Search for image / text."""
+    return dict(then="left", offset_x=0, offset_y=0, random=0, timeout=DEFAULT_FIND_TIMEOUT_MS,
+                on_fail="continue", fail_label="",
+                # check the click worked: none | gone (target disappeared) | changed (the spot changed) |
+                # image_gone / image_appears (verify_image); tries again up to `retries` times
+                verify="none", verify_image="", verify_tol=20, verify_wait=600, retries=2,
+                settle_ms=0)            # after moving onto it, wait until it stops moving (zooming card) this long
+
+
+def trigger_defaults() -> dict:
+    # every_ms: how often to look; after: resume | restart | goto | stop; cooldown_ms: no re-fire for this long
+    return dict(negate=False, every_ms=2000, after="resume", after_label="", cooldown_ms=3000)
 
 
 def fmt_ms(ms) -> str:
@@ -171,15 +210,27 @@ def default_params(step_type: str) -> dict:
         d["negate"] = False
     elif step_type == T.FIND_IMAGE:
         d = image_defaults()
-        d.update(then="left", offset_x=0, offset_y=0, random=0, timeout=DEFAULT_FIND_TIMEOUT_MS,
-                 on_fail="continue", fail_label="")
+        d.update(find_defaults())
     elif step_type == T.IF_TEXT:
         d = text_defaults()
         d["negate"] = False
     elif step_type == T.FIND_TEXT:
         d = text_defaults()
-        d.update(then="left", offset_x=0, offset_y=0, random=0, timeout=DEFAULT_FIND_TIMEOUT_MS,
-                 on_fail="continue", fail_label="")
+        d.update(find_defaults())
+    elif step_type == T.WHEN_IMAGE:
+        d = image_defaults()
+        d.update(trigger_defaults())
+    elif step_type == T.WHEN_TEXT:
+        d = text_defaults()
+        d.update(trigger_defaults())
+    elif step_type == T.SUB:
+        d = dict(name="")
+    elif step_type == T.CALL:
+        d = dict(name="", args=[])          # args: [[variable, expression], ...] set before the call
+    elif step_type == T.WAIT_STILL:
+        # quiet_ms: how long nothing may change; sensitivity: % of the area allowed to flicker
+        d = dict(region_mode="region", monitor=1, region=[0, 0, 0, 0], region_window="", quiet_ms=300,
+                 timeout=5000, sensitivity=2)
     elif step_type == T.REPEAT:
         d = dict(count=10)   # -1 = infinite
     elif step_type == T.LOG:
@@ -333,7 +384,7 @@ def mask_name_for(template: str) -> str:
 # --------------------------------------------------------------------------- #
 #  Moving a macro to another monitor / screen position
 # --------------------------------------------------------------------------- #
-REGION_TYPES = IMAGE_TYPES | {T.IF_TEXT, T.FIND_TEXT, T.READ_TEXT}
+REGION_TYPES = IMAGE_TYPES | TEXT_TYPES | {T.READ_TEXT, T.WAIT_STILL}
 
 
 def shift_steps(steps: list[Step], src: tuple, dst: tuple, scale: tuple = (1.0, 1.0),
@@ -414,6 +465,10 @@ class Structure:
     rep_end: dict[int, int]
     end_rep: dict[int, int]
     break_end: dict[int, int]
+    subs: dict = field(default_factory=dict)       # sub name -> SUB index
+    sub_end: dict = field(default_factory=dict)    # SUB index -> END SUB index
+    when_end: dict = field(default_factory=dict)   # WHEN index -> END WHEN index
+    owner: list = field(default_factory=list)      # per step: index of the SUB / WHEN it is inside, or None
 
     @property
     def ok(self) -> bool:
@@ -425,20 +480,90 @@ class Structure:
             return i, self.if_map[i][1]
         if i in self.rep_end:
             return i, self.rep_end[i]
+        if i in self.sub_end:
+            return i, self.sub_end[i]
+        if i in self.when_end:
+            return i, self.when_end[i]
         return i, i
 
 
+_VAR_REF = re.compile(r"\{\$(\w+)\}")
+
+
 def window_names(steps: list[Step]) -> list[str]:
-    """Named windows a macro uses (Focus window steps and 'Window' search regions), in order of appearance."""
+    """Named windows a macro uses (Focus window steps and 'Window' search regions), in order of appearance.
+    A name written as {$var} is taken from the CALL steps that set that variable to a quoted name."""
     out: list[str] = []
+    via_var: set[str] = set()
+
+    def add(n):
+        n = str(n).strip()
+        if n and n not in out:
+            out.append(n)
     for s in steps:
         n = ""
         if s.type == T.FOCUS_WINDOW:
             n = str(s.params.get("window", "")).strip()
         elif s.params.get("region_mode") == "window":
             n = str(s.params.get("region_window", "")).strip()
-        if n and n not in out:
-            out.append(n)
+        refs = _VAR_REF.findall(n)
+        if refs:
+            via_var.update(refs)
+        else:
+            add(n)
+    if via_var:
+        for s in steps:
+            if s.type == T.CALL:
+                for var, expr in s.params.get("args") or []:
+                    m = re.fullmatch(r'\s*"((?:[^"\\]|\\.)*)"\s*', str(expr))
+                    if str(var).lstrip("$") in via_var and m:
+                        add(m.group(1))
+    return out
+
+
+def call_args_text(args) -> str:
+    """[[var, expr], ...] -> '$win = "Storm", $card = "tempest.png"'"""
+    return ", ".join(f"${str(v).lstrip('$')} = {e}" for v, e in (args or []))
+
+
+def parse_call_args(text: str) -> list:
+    """'$win = "Storm", $n = 2' -> [["win", '"Storm"'], ["n", "2"]]. Raises ValueError on bad input."""
+    out, cur, inq, depth = [], "", False, 0
+    parts = []
+    i = 0
+    text = text or ""
+    while i < len(text):
+        ch = text[i]
+        if inq:
+            cur += ch
+            if ch == "\\" and i + 1 < len(text):
+                cur += text[i + 1]
+                i += 1
+            elif ch == '"':
+                inq = False
+        elif ch == '"':
+            inq = True
+            cur += ch
+        elif ch in "([":
+            depth += 1
+            cur += ch
+        elif ch in ")]":
+            depth -= 1
+            cur += ch
+        elif ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+        i += 1
+    parts.append(cur)
+    for part in parts:
+        if not part.strip():
+            continue
+        m = re.fullmatch(r"\s*\$?([A-Za-z_]\w*)\s*=\s*(.+?)\s*", part)
+        if not m:
+            raise ValueError(f"'{part.strip()}' should look like $name = value")
+        out.append([m.group(1), m.group(2)])
     return out
 
 
@@ -452,10 +577,17 @@ def analyze(steps: list[Step]) -> Structure:
     rep_end: dict[int, int] = {}
     end_rep: dict[int, int] = {}
     break_end: dict[int, int] = {}
+    subs: dict[str, int] = {}
+    sub_end: dict[int, int] = {}
+    when_end: dict[int, int] = {}
+    owner: list = [None] * n
     stack: list[list] = []   # [kind, idx, else_idx, breaks]
+    cur_owner = None
     d = 0
+    names = {"if": "IF", "rep": "REPEAT", "sub": "SUB", "when": "WHEN"}
     for i, s in enumerate(steps):
         t = s.type
+        owner[i] = cur_owner
         if not s.enabled:
             depth[i] = d
             continue
@@ -463,6 +595,36 @@ def analyze(steps: list[Step]) -> Structure:
             depth[i] = d
             stack.append(["if", i, None, []])
             d += 1
+        elif t in (T.SUB, T.WHEN_IMAGE, T.WHEN_TEXT):
+            kind = "sub" if t == T.SUB else "when"
+            depth[i] = d
+            if stack:
+                errors[i] = (f"{names[kind]} can't be inside {names[stack[-1][0]]} (line {stack[-1][1] + 1}) - "
+                             "subroutines and triggers go at the top level")
+            stack.append([kind, i, None, []])
+            d += 1
+            cur_owner = i
+            if t == T.SUB:
+                name = str(s.params.get("name", "")).strip()
+                if not name:
+                    errors.setdefault(i, "Subroutine has no name")
+                elif name in subs:
+                    errors.setdefault(i, f"Duplicate subroutine '{name}' (also line {subs[name] + 1})")
+                else:
+                    subs[name] = i
+        elif t in (T.END_SUB, T.END_WHEN):
+            kind = "sub" if t == T.END_SUB else "when"
+            word = "END SUB" if kind == "sub" else "END WHEN"
+            if stack and stack[-1][0] == kind:
+                _, o, _e, _b = stack.pop()
+                d -= 1
+                depth[i] = d
+                (sub_end if kind == "sub" else when_end)[o] = i
+                cur_owner = next((e[1] for e in reversed(stack) if e[0] in ("sub", "when")), None)
+            else:
+                errors[i] = (f"{word} found but the open block is {names[stack[-1][0]]} (line {stack[-1][1] + 1})"
+                             if stack else f"{word} without a matching {names[kind]}")
+                depth[i] = max(d - 1, 0)
         elif t == T.ELSE:
             if stack and stack[-1][0] == "if" and stack[-1][2] is None:
                 stack[-1][2] = i
@@ -479,7 +641,7 @@ def analyze(steps: list[Step]) -> Structure:
                 if e is not None:
                     else_map[e] = i
             else:
-                errors[i] = ("ENDIF found but the open block is a REPEAT (line %d)" % (stack[-1][1] + 1)
+                errors[i] = (f"ENDIF found but the open block is {names[stack[-1][0]]} (line {stack[-1][1] + 1})"
                              if stack else "ENDIF without a matching IF")
                 depth[i] = max(d - 1, 0)
         elif t == T.REPEAT:
@@ -496,14 +658,17 @@ def analyze(steps: list[Step]) -> Structure:
                 for b in breaks:
                     break_end[b] = i
             else:
-                errors[i] = ("END REPEAT found but the open block is an IF (line %d)" % (stack[-1][1] + 1)
-                             if stack else "END REPEAT without a matching REPEAT")
+                errors[i] = (f"END REPEAT found but the open block is {names[stack[-1][0]]} "
+                             f"(line {stack[-1][1] + 1})" if stack else "END REPEAT without a matching REPEAT")
                 depth[i] = max(d - 1, 0)
         elif t == T.BREAK:
             depth[i] = d
             for entry in reversed(stack):
                 if entry[0] == "rep":
                     entry[3].append(i)
+                    break
+                if entry[0] in ("sub", "when"):
+                    errors[i] = "BREAK outside of a REPEAT block (in this subroutine / trigger)"
                     break
             else:
                 errors[i] = "BREAK outside of a REPEAT block"
@@ -517,30 +682,63 @@ def analyze(steps: list[Step]) -> Structure:
                     errors[i] = f"Duplicate label '{name}' (also line {labels[name] + 1})"
                 else:
                     labels[name] = i
+            elif t == T.RETURN and cur_owner is None:
+                errors[i] = "RETURN outside of a subroutine or trigger"
     for kind, o, _e, _b in stack:
-        errors[o] = "IF without ENDIF" if kind == "if" else "REPEAT without END REPEAT"
+        errors[o] = {"if": "IF without ENDIF", "rep": "REPEAT without END REPEAT", "sub": "SUB without END SUB",
+                     "when": "WHEN without END WHEN"}[kind]
     for i, s in enumerate(steps):
         if not s.enabled:
             continue
-        target = None
+        p = s.params
+        targets = []
         if s.type == T.GOTO:
-            target = str(s.params.get("name", "")).strip()
-        elif s.type in (T.FIND_IMAGE, T.FIND_TEXT) and s.params.get("on_fail") == "goto":
-            target = str(s.params.get("fail_label", "")).strip()
-        if target is not None and target not in labels:
-            errors.setdefault(i, f"Unknown label '{target}'")
-        if s.type in IMAGE_TYPES and not s.params.get("template"):
+            targets.append(str(p.get("name", "")).strip())
+        elif s.type in FIND_TYPES and p.get("on_fail") == "goto":
+            targets.append(str(p.get("fail_label", "")).strip())
+        for target in targets:
+            if target not in labels:
+                errors.setdefault(i, f"Unknown label '{target}'")
+            elif owner[labels[target]] is not None and owner[labels[target]] != owner[i]:
+                what = "subroutine" if steps[owner[labels[target]]].type == T.SUB else "trigger"
+                errors.setdefault(i, f"'{target}' is inside a {what} (line {owner[labels[target]] + 1}) - "
+                                     + ("use CALL to run a subroutine" if what == "subroutine" else
+                                        "a trigger's steps only run when it fires"))
+        if s.type in WHEN_TYPES and p.get("after") == "goto":
+            target = str(p.get("after_label", "")).strip()
+            if target not in labels:
+                errors.setdefault(i, f"Unknown label '{target}'")
+            elif owner[labels[target]] is not None:
+                errors.setdefault(i, f"'{target}' must be a label outside subroutines / triggers")
+        if s.type == T.CALL:
+            name = str(p.get("name", "")).strip()
+            if name not in subs:
+                errors.setdefault(i, f"Unknown subroutine '{name}'" if name else "No subroutine chosen")
+        if s.type in IMAGE_TYPES and not p.get("template"):
             errors.setdefault(i, "No image yet - double-click the step to capture it")
-        if s.type in (T.IF_TEXT, T.FIND_TEXT) and not str(s.params.get("text", "")).strip():
+        if s.type in TEXT_TYPES and not str(p.get("text", "")).strip():
             errors.setdefault(i, "No text to look for")
+        if s.type in FIND_TYPES and p.get("verify") in ("image_gone", "image_appears") and not p.get("verify_image"):
+            errors.setdefault(i, "Check-the-click needs an image to look for")
         if s.type == T.READ_TEXT:
-            if not re.fullmatch(r"[A-Za-z_]\w*", str(s.params.get("var", "")).strip().lstrip("$")):
+            if not re.fullmatch(r"[A-Za-z_]\w*", str(p.get("var", "")).strip().lstrip("$")):
                 errors.setdefault(i, "Needs a variable name (letters, digits, _)")
-            elif s.params.get("region_mode") == "region" and not all(s.params.get("region", [0, 0, 0, 0])[2:]):
+            elif p.get("region_mode") == "region" and not all(p.get("region", [0, 0, 0, 0])[2:]):
                 errors.setdefault(i, "No area to read - double-click the step and draw around the number")
-        if s.type == T.FOCUS_WINDOW and not str(s.params.get("window", "")).strip():
+        if s.type == T.WAIT_STILL and p.get("region_mode") == "region" and not all(p.get("region", [0, 0, 0, 0])[2:]):
+            errors.setdefault(i, "No area to watch - double-click the step and draw it")
+        if s.type == T.FOCUS_WINDOW and not str(p.get("window", "")).strip():
             errors.setdefault(i, "No window name")
-        if (s.type in IMAGE_TYPES | {T.IF_TEXT, T.FIND_TEXT, T.READ_TEXT} and s.params.get("region_mode") == "window"
-                and not str(s.params.get("region_window", "")).strip()):
+        if s.type in REGION_TYPES and p.get("region_mode") == "window" and not str(p.get("region_window", "")).strip():
             errors.setdefault(i, "Search region 'Window' needs a window name")
-    return Structure(depth, errors, labels, if_map, else_map, rep_end, end_rep, break_end)
+    return Structure(depth, errors, labels, if_map, else_map, rep_end, end_rep, break_end, subs, sub_end,
+                     when_end, owner)
+
+
+def block_problems(steps: list[Step]) -> str | None:
+    """None if `steps` is a self-contained piece (every IF / REPEAT / SUB / WHEN in it is closed in it)."""
+    st = analyze(steps)
+    for i, msg in sorted(st.errors.items()):
+        if any(w in msg for w in ("without", "found but the open block", "can't be inside", "ELSE")):
+            return f"step {i + 1}: {msg}"
+    return None

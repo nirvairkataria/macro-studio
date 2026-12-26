@@ -95,7 +95,7 @@ class _Job(QObject):
 class TrainReviewDialog(QDialog):
     """Confirm the examples, analyse, then pick which suggested changes to apply."""
 
-    def __init__(self, step, examples, macro, settings, parent=None):
+    def __init__(self, step, examples, macro, settings, parent=None, intro=None):
         super().__init__(parent)
         self.step = step
         self.p = step.params
@@ -199,11 +199,11 @@ class TrainReviewDialog(QDialog):
         root.addWidget(bb)
         self.checks = []
 
-        self.hint.setText(
+        self.hint.setText(intro or (
             "Each click you made inside the search area is an example of what this step should find "
             + ("(the words under it)" if self.text else "(the image under it)")
             + "; each F6 press is a moment it should find nothing. Your original "
-            + ("text" if self.text else "image") + " is never replaced.")
+            + ("text" if self.text else "image") + " is never replaced."))
         self._prepare()
 
     # ---------------------------------------------------------------- preparing
