@@ -1109,6 +1109,17 @@ class MainWindow(QMainWindow):
         self.a_snap_ask.setCheckable(True)
         self.a_snap_ask.setChecked(bool(self.settings.get("snapshot_review_prompt", True)))
         self.a_snap_ask.toggled.connect(lambda on: self._set_setting("snapshot_review_prompt", on))
+        sm = pm.addMenu("Stop playback when I…")
+        self.a_stop_in = {}
+        for key, text in [("stop_on_move", "Move the mouse"), ("stop_on_click", "Click (or turn the wheel)"),
+                          ("stop_on_key", "Press a key")]:
+            a = sm.addAction(text)
+            a.setCheckable(True)
+            a.setChecked(bool(self.settings.get(key, False)))
+            a.toggled.connect(lambda on, k=key: self._set_setting(k, on))
+            self.a_stop_in[key] = a
+        sm.addSeparator()
+        sm.addAction("Options…", lambda: self.open_settings(tab="Playback"))
         pm.addSeparator()
         pm.addAction(hk(self._act("Record", self.toggle_record, icon="record"), "record"))
         pm.addMenu(self.rec_menu)
@@ -2107,6 +2118,7 @@ class MainWindow(QMainWindow):
         eng.finished_run.connect(self._on_finished)
         self.engine = eng
         self._full_run = test_index is None and not step_mode
+        self._start_guard(active=self._full_run)
         self._set_state("stepping" if step_mode else "playing")
         self.log_message("info", "▶ " + ("Testing step" if test_index is not None else
                                          f"Playing from line {start + 1}") +
@@ -2241,8 +2253,72 @@ class MainWindow(QMainWindow):
     def _on_engine_state(self, s):
         if self.state in ("playing", "paused", "stepping"):
             self._set_state({"running": "playing", "paused": "paused", "stepping": "stepping"}.get(s, self.state))
+        g = getattr(self, "guard", None)
+        if g is not None:
+            if s == "running" and self._full_run:
+                g.arm()
+            else:
+                g.disarm()
+
+    # ------------------------------------------------------------ stop on my input
+    def _start_guard(self, active: bool):
+        from inputguard import OWN, InputGuard
+        from hotkeys import combo_keys
+        self._stop_guard()
+        st = self.settings
+        if not active or not (st.get("stop_on_move") or st.get("stop_on_click") or st.get("stop_on_key")):
+            return
+        ignore = set()
+        for combo in (st.get("hotkeys") or {}).values():
+            ignore |= {k.lower() for k in combo_keys(combo or "")}
+        OWN.reset()
+        g = InputGuard(st.get("stop_on_move"), st.get("stop_on_click"), st.get("stop_on_key"),
+                       st.get("stop_move_px", 40), st.get("stop_grace_ms", 1000), ignore, self)
+        g.tripped.connect(self._on_guard)
+        g.start()
+        if g.error:
+            self.log_message("warn", f"Can't watch your mouse / keyboard: {g.error}")
+        self.guard = g
+
+    def _stop_guard(self):
+        g = getattr(self, "guard", None)
+        self.guard = None
+        if g is not None:
+            g.stop()
+            g.deleteLater()
+
+    def _own_window_at(self, x, y) -> bool:
+        """Is (x, y) - physical pixels - on one of Macro Studio's own visible windows?"""
+        from PySide6.QtCore import QRect
+        for w in QApplication.topLevelWidgets():
+            if not w.isVisible() or w.isMinimized():
+                continue
+            g = w.frameGeometry()
+            scr = w.screen()
+            dpr = scr.devicePixelRatio() if scr is not None else 1.0
+            sg = scr.geometry() if scr is not None else QRect()
+            # Qt geometry is in logical pixels relative to the screen's logical origin
+            px = sg.x() + (g.x() - sg.x()) * dpr
+            py = sg.y() + (g.y() - sg.y()) * dpr
+            if px <= x < px + g.width() * dpr and py <= y < py + g.height() * dpr:
+                return True
+        return False
+
+    def _on_guard(self, kind, detail, x, y):
+        g = self.guard
+        if g is None or self.engine is None or self.state != "playing":
+            return
+        if kind == "click" and self._own_window_at(x, y):
+            g.refire()                      # clicking Pause / Stop / the list is not "using the computer"
+            return
+        what = {"move": f"you moved the mouse ({detail})", "click": f"you clicked ({detail})",
+                "key": f"you pressed {detail.upper() or 'a key'}"}[kind]
+        self.log_message("warn", f"✋ Stopping: {what}. (Playback ▸ Stop playback when I… to change this)")
+        g.disarm()
+        self.engine.stop()
 
     def _on_finished(self, reason):
+        self._stop_guard()
         level = "error" if reason.startswith("Error") else "warn" if reason == "Stopped" else "ok"
         self.log_message(level, f"■ {reason}")
         self.engine = None
@@ -2539,6 +2615,10 @@ class MainWindow(QMainWindow):
         try:
             dlg = SettingsDialog(self.settings, self, tab=tab)
             if dlg.exec():
+                for k, a in getattr(self, "a_stop_in", {}).items():
+                    a.blockSignals(True)
+                    a.setChecked(bool(self.settings.get(k, False)))
+                    a.blockSignals(False)
                 self.hotkeys.set_bindings(self.settings["hotkeys"])
                 self.st_hot.setText(self._hotkey_summary())
                 self._refresh_hotkey_labels()

@@ -146,6 +146,14 @@ Your original image or text is never replaced: playback tries it first, and the 
 isn't found (`Also: ("card_look2.png")` / `Also: ("L0GAN")` in Code View). The image editor's *Clear extra
 looks* button removes them. *Undo* reverts a training.
 
+### Stop when I touch the mouse or keyboard
+
+**Playback ▸ Stop playback when I…** (or **Settings ▸ Playback**): stop the macro as soon as *you* move the
+mouse (more than 40 px by default), click / turn the wheel, or press a key. Only your own input counts –
+Windows marks what the macro does as program input, so its own moves, clicks and keys never stop it. Your
+Macro Studio hotkeys and clicks on Macro Studio's own window don't count either, nothing counts in the first
+second after Play / Resume, and it is not used while paused or stepping.
+
 ### Failure snapshots (why didn't it find it?)
 
 While a macro plays, every search that gives up – and every IF / trigger check that only *just* missed – is saved
@@ -386,6 +394,7 @@ import it.
 | `engine.py` | `QThread` playback: IF/ELSE/ENDIF, REPEAT/BREAK, LABEL/GOTO, variables, safe expressions, input backend. |
 | `recorder.py` | Global `pynput` recording and conversion into steps. |
 | `smartrec.py`, `ui_smartrec.py` | Smart Record: screenshots around every click, shape / text detection, the review window. |
+| `inputguard.py` | Stop playback when you move the mouse / click / press a key. |
 | `snapshots.py`, `ui_snapshots.py` | Failure snapshots: saving misses in the background while playing, the review window. |
 | `trainer.py`, `ui_train.py` | Train this step: watching your clicks, working out better settings / area / extra looks, the review window. |
 | `snipper.py` | Multi-monitor capture overlay (shapes, region, eyedropper) and the match highlight. |

@@ -21,6 +21,7 @@ from PySide6.QtCore import QThread, Signal
 
 import vision
 from hotkeys import name_to_pynput, normalize_key
+from inputguard import OWN
 import copy
 
 from models import FIND_TYPES, IF_TYPES, T, WHEN_TYPES, Step, analyze, image_defaults
@@ -189,15 +190,20 @@ class InputBackend:
             for i in range(1, steps + 1):
                 t = i / steps
                 t = t * t * (3 - 2 * t)  # smoothstep
-                self._mouse.position = (int(sx + (x - sx) * t), int(sy + (y - sy) * t))
+                px, py = int(sx + (x - sx) * t), int(sy + (y - sy) * t)
+                OWN.moved(px, py)
+                self._mouse.position = (px, py)
                 if sleeper:
                     if not sleeper(duration_ms / steps):
                         return
                 else:
                     time.sleep(duration_ms / steps / 1000)
+        OWN.moved(x, y)
         self._mouse.position = (x, y)
+        OWN.moved(x, y)
 
     def button_down(self, btn):
+        OWN.button(+1 if btn not in self.held_buttons else 0)
         if self.di:
             self.di.mouseDown(button=btn, _pause=False)
         else:
@@ -205,10 +211,13 @@ class InputBackend:
         self.held_buttons.add(btn)
 
     def button_up(self, btn):
+        OWN.button(0)
         if self.di:
             self.di.mouseUp(button=btn, _pause=False)
         else:
             self._mouse.release(getattr(self._Button, btn))
+        if btn in self.held_buttons:
+            OWN.button(-1)
         self.held_buttons.discard(btn)
 
     def click(self, btn, count=1):
@@ -220,10 +229,13 @@ class InputBackend:
                 time.sleep(0.05)
 
     def scroll(self, amount):
+        OWN.button(0)
         self._mouse.scroll(0, int(amount))
+        OWN.button(0)
 
     # ---- keyboard -----------------------------------------------------
     def key_down(self, name):
+        OWN.key()
         n = normalize_key(name)
         if self.di and (n in self.di.KEYBOARD_MAPPING):
             self.di.keyDown(n, _pause=False)
@@ -232,6 +244,7 @@ class InputBackend:
         self.held_keys.add(n)
 
     def key_up(self, name):
+        OWN.key()
         n = normalize_key(name)
         if self.di and (n in self.di.KEYBOARD_MAPPING):
             self.di.keyUp(n, _pause=False)
@@ -258,7 +271,9 @@ class InputBackend:
             if ch == "\n":
                 self.key_press("enter")
             else:
+                OWN.key()
                 self._kb.type(ch)  # unicode-safe
+                OWN.key()
             if interval_ms:
                 if sleeper:
                     if not sleeper(interval_ms):

@@ -29,6 +29,11 @@ DEFAULTS = {
     "min_wait_ms": 30,
     "minimize_on_record": True,
     "minimize_on_play": False,
+    "stop_on_move": False,          # stop playback when I move the mouse
+    "stop_on_click": False,         # ... click (or turn the wheel)
+    "stop_on_key": False,           # ... press a key (not the Macro Studio hotkeys)
+    "stop_move_px": 40,             # how far the mouse must move
+    "stop_grace_ms": 1000,          # not in the first moment after Play / Resume
     "fast_search": True,            # coarse-to-fine template matching
     "search_interval_ms": 100,      # delay between scans for FIND IMAGE with timeout
     "click_delay_ms": 15,           # pause between move and click (games often need it)

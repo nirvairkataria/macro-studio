@@ -2806,6 +2806,29 @@ class SettingsDialog(QDialog):
         self.park.setChecked(bool(d.get("park_mouse", False)))
         self.upd = QCheckBox("Check for updates when Macro Studio starts (once a day)")
         self.upd.setChecked(bool(d.get("check_updates", True)))
+        sb = QGroupBox("Stop playback when I…")
+        sg = QGridLayout(sb)
+        self.stop_move = QCheckBox("move the mouse")
+        self.stop_move.setChecked(bool(d.get("stop_on_move", False)))
+        self.stop_click = QCheckBox("click a mouse button (or turn the wheel)")
+        self.stop_click.setChecked(bool(d.get("stop_on_click", False)))
+        self.stop_key = QCheckBox("press a key")
+        self.stop_key.setChecked(bool(d.get("stop_on_key", False)))
+        self.stop_px = spin(5, 2000, int(d.get("stop_move_px", 40)), " px", 5)
+        self.stop_px.setToolTip("How far you must move the mouse - so a bumped desk doesn't stop it")
+        self.stop_grace = dspin(0, 10, int(d.get("stop_grace_ms", 1000)) / 1000.0, 0.5, 1, " s")
+        self.stop_grace.setToolTip("Nothing you do in this moment after Play / Resume counts (you just clicked "
+                                   "Play or pressed the hotkey)")
+        sg.addWidget(self.stop_move, 0, 0)
+        sg.addWidget(QLabel("by more than"), 0, 1)
+        sg.addWidget(self.stop_px, 0, 2)
+        sg.addWidget(self.stop_click, 1, 0, 1, 3)
+        sg.addWidget(self.stop_key, 2, 0, 1, 3)
+        sg.addWidget(QLabel("Start watching after Play"), 3, 0)
+        sg.addWidget(self.stop_grace, 3, 1, 1, 2)
+        sg.addWidget(hint("Only your own mouse / keyboard counts – what the macro does never stops it. The "
+                          "Macro Studio hotkeys (pause, stop…) and clicks on Macro Studio's own window don't count. "
+                          "Not used while paused or stepping."), 4, 0, 1, 3)
         pf.addRow("Keyboard / mouse backend", self.backend)
         pf.addRow("Delay between move and click", self.click_delay)
         pf.addRow("Re-scan interval (Search with wait)", self.scan_iv)
@@ -2814,6 +2837,7 @@ class SettingsDialog(QDialog):
         pf.addRow("", self.min_play)
         pf.addRow("", self.park)
         pf.addRow("", self.upd)
+        pf.addRow(sb)
         tabs.addTab(pb, "Playback")
 
         # recording
@@ -2941,6 +2965,9 @@ class SettingsDialog(QDialog):
                  search_interval_ms=self.scan_iv.value(), fast_search=self.fast.isChecked(),
                  highlight_matches=self.highlight.isChecked(), minimize_on_play=self.min_play.isChecked(),
                  park_mouse=self.park.isChecked(), check_updates=self.upd.isChecked(),
+                 stop_on_move=self.stop_move.isChecked(), stop_on_click=self.stop_click.isChecked(),
+                 stop_on_key=self.stop_key.isChecked(), stop_move_px=self.stop_px.value(),
+                 stop_grace_ms=int(round(self.stop_grace.value() * 1000)),
                  record_mouse_moves=self.rec_moves.isChecked(), move_sample_ms=self.move_ms.value(),
                  record_clicks=self.rec_clicks.isChecked(), record_scroll=self.rec_scroll.isChecked(),
                  record_keys=self.rec_keys.isChecked(),
