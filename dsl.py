@@ -1122,4 +1122,7 @@ WINDOWS      FOCUS WINDOW "Storm" [Wait: 150]    bring a named window to the fro
 MISC         LOG "count is {$count}"   STOP   # comment   // disabled line   step ; trailing note
 VARIABLES    set automatically: $found $match_x $match_y $match_conf $match_scale $mouse_x $mouse_y
              $loop (current REPEAT iteration, starting at 1)  $ocr_text
+FUNCTIONS    len() upper() lower() contains(a, b) int() round() min() max() abs() random(a, b)
+             now() = a clock in milliseconds:  SET $t0 = now()  ...  IF now() - $t0 >= 5000
+             char($s, 2) = 2nd letter of $s     mid($s, 2, 3) = 3 letters from the 2nd
 """

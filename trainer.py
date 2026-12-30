@@ -253,7 +253,7 @@ def _search(img, origin, tpl, mask, p, k=1):
     if img is None or img.shape[0] < th * smin * 0.95 or img.shape[1] < tw * smin * 0.95:
         return []
     try:
-        return vision.search(img, origin, tpl, mask, p, fast=True, k=k)
+        return vision.search(img, origin, tpl, mask, p, fast=True, k=k, prune=False)
     except Exception:
         return []
 

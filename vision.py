@@ -606,7 +606,7 @@ def _pool(n):
 
 
 def _template_search(hay, origin, tpl, mask, p, fast=True, stop_event=None, progress=None, k=4,
-                     exhaustive=False):
+                     exhaustive=False, prune=True):
     method = p.get("method", "ccoeff")
     gray = bool(p.get("grayscale"))
     threshold = tolerance_to_threshold(p.get("tolerance", 20))
@@ -618,7 +618,8 @@ def _template_search(hay, origin, tpl, mask, p, fast=True, stop_event=None, prog
     if fast:
         f = float(min(1.0, max(0.2, (15.0 if float(p.get("rotation", 0) or 0) > 30 else 18.0) / max(smallest, 1e-6))))
         if H_ * W_ * f * f < 150_000:
-            f = min(1.0, float(np.sqrt(150_000 / max(1, H_ * W_))))
+            # small search area: keep more resolution - but no more than a ~48 px coarse template needs
+            f = min(1.0, float(np.sqrt(150_000 / max(1, H_ * W_))), max(f, 48.0 / max(smallest, 1e-6)))
         hay_c, tpl_c = _gray(hay), _gray(tpl)
     else:
         f = 1.0
@@ -642,12 +643,20 @@ def _template_search(hay, origin, tpl, mask, p, fast=True, stop_event=None, prog
             scales = sorted({round(scales[0] + i * (scales[-1] - scales[0]) / n, 4) for i in range(n + 1)})
             sstep = abs(scales[1] - scales[0]) if len(scales) > 1 else sstep
     combos = [(s, a) for a in angles for s in scales]
+    if not exhaustive:
+        # most targets are shown at (about) the captured size and upright: look there first, so the early exit
+        # usually comes after one coarse pass instead of after the whole range
+        combos.sort(key=lambda c: (abs(c[1]), abs(np.log(max(c[0], 1e-6)))))
+    # Refining a coarse hit (full resolution, masked, verified) is what costs time. A spot whose coarse score
+    # is far below the threshold can't refine into a match, so for a normal search it is skipped - a search
+    # that finds nothing then takes a few ms instead of a few hundred. Exhaustive / analysis searches keep all.
+    floor = -1.0 if (exhaustive or not prune) else min(threshold - 0.3, 0.5)
 
     def refine(x_c, y_c, w_c, h_c, s0, a0):
         """Full-res, fine scale/angle search around a coarse hit; returns verified Candidate."""
         cx, cy = (x_c + w_c / 2) / f, (y_c + h_c / 2) / f
         best = None
-        ss = sorted({s for s in (s0 - sstep / 2, s0, s0 + sstep / 2) if s > 0})
+        ss = sorted({s for s in (s0 - sstep / 2, s0, s0 + sstep / 2) if s > 0}, key=lambda s: abs(s - s0))
         if len(angles) > 1:
             n = max(1, int(round(astep_c / 2 / astep_f)))
             aa = sorted({round(a0 + i * astep_f, 2) for i in range(-n, n + 1)})
@@ -669,6 +678,8 @@ def _template_search(hay, origin, tpl, mask, p, fast=True, stop_event=None, prog
                 conf, (lx, ly) = _match(roi, t2, m2, method)
                 if best is None or conf > best[0]:
                     best = (conf, rx0 + lx + vw / 2, ry0 + ly + vh / 2, s, a)
+            if not exhaustive and best is not None and best[0] >= 0.97:
+                break                       # (the coarse scale first) near-perfect already: skip the in-betweens
         if best is None:
             return None
         _, ccx, ccy, s, a = best
@@ -684,6 +695,7 @@ def _template_search(hay, origin, tpl, mask, p, fast=True, stop_event=None, prog
         return [(conf, x, y, vw, vh, s, a) for conf, (x, y) in _peaks(_conf_map(hay_c, t2, m2, method), 3, vw, vh)]
 
     raw = []
+    refined = set()                         # coarse hits already refined (never refine the same one twice)
     live_best, live_coarse = None, -1.0
     stop_early = False
     # matchTemplate releases the GIL: big grids (rotation) run on all cores, in small batches so
@@ -700,8 +712,9 @@ def _template_search(hay, origin, tpl, mask, p, fast=True, stop_event=None, prog
             i += 1
             for conf, x, y, vw, vh, _, _ in peaks:
                 raw.append((conf, x, y, vw, vh, s, a))
-                if conf > live_coarse + 0.005 and not stop_early:
+                if conf > live_coarse + 0.005 and conf >= floor and not stop_early:
                     live_coarse = conf
+                    refined.add((x, y, vw, vh, s, a))
                     cand = refine(x, y, vw, vh, s, a)
                     if cand and (live_best is None or cand.confidence > live_best.confidence):
                         live_best = cand
@@ -713,9 +726,13 @@ def _template_search(hay, origin, tpl, mask, p, fast=True, stop_event=None, prog
             if stop_early:
                 break
 
+    if stop_early and live_best is not None:
+        return [live_best]                  # an excellent, colour-checked match: the others can't beat it
     raw.sort(key=lambda r: -r[0])
     picked = []
     for r in raw:
+        if r[0] < floor:
+            break                           # sorted: the rest are lower still
         rect = (r[1] / f, r[2] / f, r[3] / f, r[4] / f)
         if not any(_same_place(rect, (q[1] / f, q[2] / f, q[3] / f, q[4] / f)) for q in picked):
             picked.append(r)
@@ -723,6 +740,8 @@ def _template_search(hay, origin, tpl, mask, p, fast=True, stop_event=None, prog
             break
     cands = [live_best] if live_best else []
     for r in picked:
+        if tuple(r[1:]) in refined:
+            continue
         c = refine(*r[1:])
         if c:
             cands.append(c)
@@ -827,22 +846,23 @@ def _feature_search(hay, origin, tpl, mask, p, k=2, stop_event=None, progress=No
     return _rank(cands, k)
 
 
-def search(hay, origin, tpl, mask, p, fast=True, stop_event=None, progress=None, k=4, exhaustive=False):
+def search(hay, origin, tpl, mask, p, fast=True, stop_event=None, progress=None, k=4, exhaustive=False,
+           prune=True):
     """Ranked, verified candidates for an image step (best first, distinct locations)."""
     if p.get("match_mode", "template") == "features":
         return _feature_search(hay, origin, tpl, mask, p, k=k, stop_event=stop_event, progress=progress)
-    return _template_search(hay, origin, tpl, mask, p, fast, stop_event, progress, k, exhaustive)
+    return _template_search(hay, origin, tpl, mask, p, fast, stop_event, progress, k, exhaustive, prune)
 
 
-def find_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=None) -> MatchResult:
+def find_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=None, prune=True) -> MatchResult:
     """High level image search for IF IMAGE / FIND IMAGE step params: the image, then its extra looks
     (alt_templates, e.g. learned by training) on the same screenshot until one is found."""
     alts = [a for a in (p.get("alt_templates") or []) if a]
     if not alts:
-        return _find_one_image(assets_dir, p, screenshot, fast, stop_event)
+        return _find_one_image(assets_dir, p, screenshot, fast, stop_event, prune)
     if screenshot is None:
         screenshot = grab(resolve_region(p))
-    res = _find_one_image(assets_dir, p, screenshot, fast, stop_event)
+    res = _find_one_image(assets_dir, p, screenshot, fast, stop_event, prune)
     if res.found:
         return res
     best = res
@@ -851,7 +871,7 @@ def find_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=
             break
         q = dict(p, template=alt, alt_templates=[])
         try:
-            r = _find_one_image(assets_dir, q, screenshot, fast, stop_event)
+            r = _find_one_image(assets_dir, q, screenshot, fast, stop_event, prune)
         except VisionError:
             continue                       # a missing extra-look file must not break the step
         if r.found:
@@ -863,7 +883,8 @@ def find_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=
     return best
 
 
-def _find_one_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=None) -> MatchResult:
+def _find_one_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_event=None,
+                    prune=True) -> MatchResult:
     t0 = time.perf_counter()
     tpl_name = p.get("template", "")
     if not tpl_name:
@@ -872,7 +893,7 @@ def _find_one_image(assets_dir: str, p: dict, screenshot=None, fast=True, stop_e
     rx, ry, rw, rh = resolve_region(p)
     hay = screenshot if screenshot is not None else grab((rx, ry, rw, rh))
     threshold = tolerance_to_threshold(p.get("tolerance", 20))
-    cands = search(hay, (rx, ry), tpl, mask, p, fast=fast, stop_event=stop_event, k=2)
+    cands = search(hay, (rx, ry), tpl, mask, p, fast=fast, stop_event=stop_event, k=2, prune=prune)
     res = MatchResult(threshold=threshold, shape=p.get("shape", "rect"), mode=p.get("match_mode", "template"))
     if cands:
         c = cands[0]

@@ -212,6 +212,13 @@ If it still didn't work it counts as *not found* (your stop / goto / continue ch
 before clicking. **Wait ▸ Wait until the screen is still** (`WAIT STILL`) waits until an area stops changing –
 faster and more reliable than a fixed wait after an animation.
 
+### Timing and text in variables
+
+`now()` is a clock in milliseconds, for "keep doing this for 5 seconds":
+`SET $t0 = now()` … `SET $passed = now() - $t0` … `IF $passed < 5000`. `char($s, 2)` is the 2nd letter of
+`$s` and `mid($s, 2, 3)` three letters from the 2nd – handy for remembering a sequence as text
+(`SET $seq = $seq + "L"`) and playing it back one letter at a time.
+
 ### Several game windows (dual-boxing)
 
 A macro can control several windows, even two copies of the same game with the same title.

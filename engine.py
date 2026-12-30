@@ -42,7 +42,10 @@ _CMP = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.Lt
 _FUNCS = {"int": int, "float": float, "str": str, "round": round, "abs": abs, "min": min, "max": max,
           "len": len, "random": lambda a=0, b=1: random.randint(int(a), int(b)),
           "upper": lambda s: str(s).upper(), "lower": lambda s: str(s).lower(),
-          "contains": lambda a, b: str(b).lower() in str(a).lower(), "sqrt": math.sqrt}
+          "contains": lambda a, b: str(b).lower() in str(a).lower(), "sqrt": math.sqrt,
+          "now": lambda: int(time.monotonic() * 1000),
+          "char": lambda s, n: (str(s)[int(n) - 1] if 1 <= int(n) <= len(str(s)) else ""),
+          "mid": lambda s, start, length=1: str(s)[max(0, int(start) - 1):max(0, int(start) - 1) + max(0, int(length))]}
 _WORDS = {"true": True, "false": False, "yes": True, "no": False, "on": True, "off": False,
           "none": None, "null": None}
 
@@ -122,8 +125,16 @@ def evaluate(expr: str, variables: dict):
         if isinstance(n, ast.IfExp):
             return ev(n.body) if ev(n.test) else ev(n.orelse)
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in _FUNCS:
-            return _FUNCS[n.func.id](*[coerce(ev(a)) if n.func.id not in ("str", "len", "upper", "lower", "contains")
-                                       else ev(a) for a in n.args])
+            keep = ("str", "len", "upper", "lower", "contains", "char", "mid")
+            args = [ev(a) for a in n.args]
+            if n.func.id in ("char", "mid"):     # the text stays text, the positions are numbers
+                args = [str(args[0])] + [coerce(a) for a in args[1:]] if args else args
+            elif n.func.id not in keep:
+                args = [coerce(a) for a in args]
+            try:
+                return _FUNCS[n.func.id](*args)
+            except (TypeError, ValueError) as e:
+                raise ExprError(f"{n.func.id}(): {e}")
         raise ExprError(f"unsupported expression: {expr}")
 
     return ev(tree)
@@ -493,7 +504,8 @@ class PlaybackEngine(QThread):
 
     def _image_search(self, i: int, s: Step) -> vision.MatchResult:
         res = vision.find_image(self.assets_dir, s.params, screenshot=self._shot(s.params),
-                                fast=bool(self.settings.get("fast_search", True)), stop_event=self._stop)
+                                fast=bool(self.settings.get("fast_search", True)), stop_event=self._stop,
+                                prune=self.test_index is None)     # testing one step: always show the best spot
         self.log.emit("match", f"L{i + 1} {s.params.get('template')}: {res.summary()}")
         self._set_match_vars(res)
         if res.found:
@@ -530,6 +542,15 @@ class PlaybackEngine(QThread):
             return
         try:
             from dsl import step_to_line
+            if res.mode != "text" and not res.found and not (res.w and res.h):
+                # playback searches skip hopeless spots to stay fast; for the snapshot, score the very same
+                # screenshot in full once, so the review can show the best candidate and its numbers
+                try:
+                    full = vision.find_image(self.assets_dir, s.params, screenshot=self._last_shot, prune=False)
+                    if not full.found:
+                        res = full
+                except Exception:
+                    pass
             rect = vision.resolve_region(s.params)
             rec = dict(step=i, type=s.type, line=step_to_line(s), params=copy.deepcopy(s.params),
                        rect=[int(v) for v in rect], kind=kind, waited_ms=int(waited_ms), time=time.time(),

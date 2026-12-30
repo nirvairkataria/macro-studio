@@ -1274,7 +1274,7 @@ class ImageEditor(Editor):
         try:
             with hidden_windows():
                 res = vision.find_image(self.macro.assets_dir, p,
-                                        fast=bool(self.ctx["settings"].get("fast_search", True)))
+                                        fast=bool(self.ctx["settings"].get("fast_search", True)), prune=False)
             flash_match(res, duration_ms=2000)
             ok = res.found
             self.result.setText(res.summary())
