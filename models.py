@@ -724,6 +724,9 @@ def analyze(steps: list[Step]) -> Structure:
             errors.setdefault(i, "No image yet - double-click the step to capture it")
         if s.type in TEXT_TYPES and not str(p.get("text", "")).strip():
             errors.setdefault(i, "No text to look for")
+        if (s.type in IMAGE_TYPES or s.type in TEXT_TYPES) and p.get("region_mode") == "region" \
+                and not all(list(p.get("region", [0, 0, 0, 0]))[2:]):
+            errors.setdefault(i, "No search area yet - double-click the step and draw it")
         if s.type in FIND_TYPES and p.get("verify") in ("image_gone", "image_appears") and not p.get("verify_image"):
             errors.setdefault(i, "Check-the-click needs an image to look for")
         if s.type == T.READ_ARROW:
