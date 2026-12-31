@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QProgressBar, QPushButton, QRadioButton, QSlider, QSpinBox, QTableWidget,
                                QTableWidgetItem, QTabWidget, QToolButton, QToolTip, QVBoxLayout, QWidget)
 
+import cv2
 import vision
 from hotkeys import COMMON_KEYS, normalize_key
 from models import (COMPARE_OPS, FIND_THEN, IF_TYPES, IMAGE_TYPES, SHAPE_NAMES, STEP_INFO, WHEN_TYPES, Step, T, fmt_ms,
@@ -2408,6 +2409,97 @@ def models_window_names(ctx) -> list[str]:
     return window_names(m.steps) if m is not None else []
 
 
+class ReadArrowEditor(Editor):
+    """READ ARROW: which way a coloured arrow in an area points (dance / rhythm games, direction prompts)."""
+    def __init__(self, step, ctx, parent=None):
+        super().__init__(step, ctx, parent, use_form=False)
+        p = self.p
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        box = QGroupBox("Read")
+        f = QFormLayout(box)
+        f.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.var = QLineEdit(str(p.get("var", "arrow")).lstrip("$"))
+        self.var.setValidator(QRegularExpressionValidator(QRegularExpression(r"\$?[A-Za-z_]\w*")))
+        f.addRow("Into variable  $", self.var)
+        self.color = QComboBox()
+        for c in vision.ARROW_COLORS:
+            self.color.addItem(c.capitalize(), c)
+        self.color.setCurrentIndex(max(0, self.color.findData(p.get("color", "yellow"))))
+        f.addRow("Arrow colour", self.color)
+        self.strength = spin(1, 255, int(p.get("strength", 85)))
+        self.strength.setToolTip("How strongly coloured the arrow must be. Lower it if faint arrows are missed; "
+                                 "raise it if gold / beige things nearby count as an arrow. The preview shows the "
+                                 "strength it sees right now.")
+        f.addRow("Strength", self.strength)
+        root.addWidget(box)
+        root.addWidget(hint("$" + "arrow = left / right / up / down, or empty when no arrow is there ($found = 0).\n"
+                            "Works at any size and brightness; arrows of other colours are ignored. Draw the area "
+                            "around where the arrows appear - not over other things of that colour."))
+        self.region = RegionBox(self, p, "Area to watch", on_drawn=lambda *_: self._read(),
+                                tip="Around where the arrows pop up, a little bigger than one arrow.")
+        root.addWidget(self.region)
+        live = QGroupBox("Preview - what it sees right now")
+        lv = QHBoxLayout(live)
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setStyleSheet("background:#0d1015; border:1px solid #2c333f; border-radius:4px;")
+        self.preview.setMinimumSize(140, 100)
+        self.result = QLabel("Draw the area first.")
+        self.result.setWordWrap(True)
+        lv.addWidget(self.preview)
+        lv.addWidget(self.result, 1)
+        root.addWidget(live)
+        root.addStretch(1)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._read)
+        self._timer.start(400)
+
+    def hideEvent(self, e):
+        self._timer.stop()
+        super().hideEvent(e)
+
+    def _read(self):
+        p = self.params()
+        if p.get("region_mode") == "region" and not all(p["region"][2:]):
+            return
+        try:
+            img = vision.grab(vision.resolve_region(p))
+            res = vision.read_arrow(p, screenshot=img)
+        except Exception as e:  # noqa: BLE001
+            self.result.setText(f"Error: {e}")
+            return
+        show = img.copy()
+        if res.box:
+            rx, ry = vision.resolve_region(p)[:2]
+            x, y, w, h = res.box
+            cv2.rectangle(show, (x - rx, y - ry), (x - rx + w, y - ry + h), (80, 220, 60) if res.found else
+                          (60, 160, 255), 2)
+        h, w = show.shape[:2]
+        k = min(4.0, 220 / max(w, 1), 140 / max(h, 1))
+        self.preview.setPixmap(QPixmap.fromImage(bgr_to_qimage(show)).scaled(
+            max(1, int(w * k)), max(1, int(h * k)), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        var = p.get("var", "arrow")
+        if res.found:
+            self.result.setText(f"${var} = {res.direction}\n{res.summary()}")
+            self.result.setStyleSheet("color:#3ddc84; font-weight:600")
+        else:
+            self.result.setText(f"${var} = \"\" (no arrow)\n{res.note}")
+            self.result.setStyleSheet("color:#ffb347; font-weight:600")
+
+    def validate(self):
+        if not self.var.text().strip().lstrip("$"):
+            return "Give the variable a name."
+        if self.region.r_reg.isChecked() and (self.region.rw.value() <= 0 or self.region.rh.value() <= 0):
+            return "Draw the area to watch."
+
+    def params(self):
+        self.region.apply(self.p)
+        self.p.update(var=self.var.text().strip().lstrip("$") or "arrow", color=self.color.currentData(),
+                      strength=self.strength.value())
+        return self.p
+
+
 def macro_subs(ctx) -> list[str]:
     m = ctx.get("macro")
     return [str(s.params.get("name", "")) for s in (m.steps if m is not None else [])
@@ -2699,7 +2791,7 @@ EDITORS = {
     T.FIND_IMAGE: ImageEditor, T.IF_TEXT: TextEditor, T.FIND_TEXT: TextEditor, T.REPEAT: RepeatEditor, T.LOG: LogEditor,
     T.COMMENT: CommentEditor, T.FOCUS_WINDOW: FocusWindowEditor, T.READ_TEXT: ReadTextEditor,
     T.SUB: SubEditor, T.CALL: CallEditor, T.WHEN_IMAGE: ImageEditor, T.WHEN_TEXT: TextEditor,
-    T.WAIT_STILL: WaitStillEditor,
+    T.WAIT_STILL: WaitStillEditor, T.READ_ARROW: ReadArrowEditor,
 }
 
 
@@ -2741,7 +2833,7 @@ class StepDialog(QDialog):
         bb.rejected.connect(self.reject)
         v.addWidget(bb)
         self.setMinimumWidth(720 if step.type in IMAGE_TYPES else
-                             680 if step.type in (T.IF_TEXT, T.FIND_TEXT, T.WHEN_TEXT, T.READ_TEXT,
+                             680 if step.type in (T.IF_TEXT, T.FIND_TEXT, T.WHEN_TEXT, T.READ_TEXT, T.READ_ARROW,
                                                   T.WAIT_STILL) else 520)
 
     def _ok(self):

@@ -212,6 +212,15 @@ If it still didn't work it counts as *not found* (your stop / goto / continue ch
 before clicking. **Wait ▸ Wait until the screen is still** (`WAIT STILL`) waits until an area stops changing –
 faster and more reliable than a fixed wait after an animation.
 
+### Reading arrow directions (dance / rhythm games)
+
+**Insert ▸ Image ▸ Read arrow direction** (`READ ARROW $dir [Color: Yellow, Region: (x,y,w,h)]`) looks at an
+area and sets `$dir` to `left`, `right`, `up` or `down` – or empty with `$found = 0` when no arrow is there.
+It needs no captured picture: it finds the most strongly coloured shape and tells the tip from the tail, so the
+arrow's size and brightness don't matter, and arrows of another colour (e.g. green ones while you repeat a
+sequence) are ignored. One reading takes a millisecond or two. The editor shows a live preview with the
+colour strength it sees – lower **Strength** for faint arrows, raise it if nearby gold or beige counts.
+
 ### Timing and text in variables
 
 `now()` is a clock in milliseconds, for "keep doing this for 5 seconds":

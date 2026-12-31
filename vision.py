@@ -1396,3 +1396,92 @@ def find_text(p: dict, engine: str = "auto", tesseract_cmd: str = "", screenshot
     res.note = "; ".join(notes)
     res.elapsed_ms = (time.perf_counter() - t0) * 1000
     return res
+
+
+# --------------------------------------------------------------------------- #
+#  READ ARROW: which way does the coloured arrow in this area point?
+# --------------------------------------------------------------------------- #
+ARROW_COLORS = ("yellow", "red", "green", "blue", "white")
+ARROW_WORDS = ("left", "right", "up", "down")
+
+
+def color_strength(img: np.ndarray, color: str) -> np.ndarray:
+    """How strongly each pixel is the named colour (0 or less = not at all). Brightness-tolerant: a faded or
+    darker arrow just scores lower, a different colour scores nothing."""
+    b, g, r = (img[..., i].astype(np.int16) for i in range(3))
+    if color == "red":
+        return r - np.maximum(g, b) - np.abs(g - b) // 2
+    if color == "green":
+        return g - np.maximum(r, b) - np.abs(r - b) // 2
+    if color == "blue":
+        return b - np.maximum(r, g) - np.abs(r - g) // 2
+    if color == "white":
+        mx, mn = np.maximum(np.maximum(r, g), b), np.minimum(np.minimum(r, g), b)
+        return mn - 2 * (mx - mn) - 60
+    return np.minimum(r, g) - b - np.abs(r - g)            # yellow: red and green high and equal, blue low
+
+
+@dataclass
+class ArrowResult:
+    found: bool
+    direction: str = ""         # left / right / up / down ("" = none)
+    strength: float = 0.0       # colour strength of the strongest pixels in the area
+    clarity: float = 0.0        # how clearly one end is the tip (0..1)
+    box: tuple | None = None    # the arrow's bounding box, screen coordinates
+    elapsed_ms: float = 0.0
+    note: str = ""
+
+    def summary(self) -> str:
+        if self.found:
+            return f"arrow points {self.direction.upper()}  (colour {self.strength:.0f}, clear {self.clarity:.0%})  " \
+                   f"[{self.elapsed_ms:.0f} ms]"
+        return f"no arrow - {self.note}  [{self.elapsed_ms:.0f} ms]"
+
+
+def read_arrow(p: dict, screenshot=None) -> ArrowResult:
+    """Find the strongest blob of the colour in the region and tell which way it points: its long side gives
+    left/right or up/down, and the narrow end (the tip) - not the flared tail - gives the way. Size-independent,
+    needs no captured image, and other colours (e.g. green echo arrows when looking for yellow) never count."""
+    t0 = time.perf_counter()
+    rx, ry, rw, rh = resolve_region(p)
+    img = screenshot if screenshot is not None else grab((rx, ry, rw, rh))
+    res = ArrowResult(False)
+    color = str(p.get("color", "yellow")).lower()
+    min_strength = float(p.get("strength", 85))
+    s = color_strength(img[..., :3], color)
+    peak = float(np.percentile(s, 99.5)) if s.size else 0.0
+    res.strength = max(0.0, peak)
+    if peak < min_strength:
+        res.note = f"nothing {color} enough (strongest {max(0.0, peak):.0f}, needs {min_strength:.0f})"
+    else:
+        m = (s > max(min_strength * 0.6, peak * 0.45)).astype(np.uint8)
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+        best = None
+        min_area = max(30, int(0.003 * img.shape[0] * img.shape[1]))
+        for k in range(1, n):
+            x, y, w, h, area = (int(v) for v in st[k])
+            if area < min_area or area < 0.3 * w * h:       # specks, and hollow shapes like a ring around it
+                continue
+            if best is None or area > best[4]:
+                best = (x, y, w, h, area, k)
+        if best is None:
+            res.note = f"{color} found, but no solid shape"
+        else:
+            x, y, w, h, area, k = best
+            blob = lab[y:y + h, x:x + w] == k
+            horiz = w >= h
+            prof = (blob.sum(axis=0) if horiz else blob.sum(axis=1)).astype(np.float32)
+            prof /= max(1.0, float(prof.max()))
+            e = max(1, int(len(prof) * 0.12))
+            a_end, b_end = float(prof[:e].mean()), float(prof[-e:].mean())
+            res.clarity = abs(a_end - b_end)
+            res.box = (rx + x, ry + y, w, h)
+            if res.clarity < float(p.get("clarity", 8)) / 100.0:
+                res.note = f"{color} shape found, but neither end is clearly a tip"
+            else:
+                first = a_end < b_end
+                res.direction = ("left" if first else "right") if horiz else ("up" if first else "down")
+                res.found = True
+    res.elapsed_ms = (time.perf_counter() - t0) * 1000
+    return res

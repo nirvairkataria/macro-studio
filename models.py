@@ -51,6 +51,7 @@ class T:
     COMMENT = "comment"
     FOCUS_WINDOW = "focus_window"  # bring a named (bound) window to the front
     READ_TEXT = "read_text"      # OCR a small area into a variable (numbers or text)
+    READ_ARROW = "read_arrow"    # which way a coloured arrow in an area points -> variable
     SUB = "sub"                  # SUB name ... END SUB: a subroutine, run with CALL (skipped otherwise)
     END_SUB = "end_sub"
     CALL = "call"                # run a subroutine, then come back
@@ -112,6 +113,7 @@ STEP_INFO: dict[str, dict] = {
     T.COMMENT:     dict(name="Comment",          cat="Misc",     color="#6b7686", glyph="#"),
     T.FOCUS_WINDOW: dict(name="Focus window",    cat="Window",   color="#4ad0ff", glyph="❐"),
     T.READ_TEXT:   dict(name="Read number / text", cat="Image",  color="#ff6b9a", glyph="№"),
+    T.READ_ARROW:  dict(name="Read arrow direction", cat="Image", color="#ffc94d", glyph="➜"),
     T.SUB:         dict(name="Subroutine",       cat="Logic",    color="#8fd16a", glyph="ƒ"),
     T.END_SUB:     dict(name="End subroutine",   cat="Logic",    color="#8fd16a", glyph="⏎"),
     T.CALL:        dict(name="Call subroutine",  cat="Logic",    color="#8fd16a", glyph="↳"),
@@ -240,6 +242,10 @@ def default_params(step_type: str) -> dict:
     elif step_type == T.READ_TEXT:
         # var: variable that receives the value; numbers: digits only (-> int); tries: readings before giving up
         d = dict(var="value", numbers=True, tries=3, region_mode="region", monitor=1, region=[0, 0, 0, 0],
+                 region_window="")
+    elif step_type == T.READ_ARROW:
+        # color: the arrow's colour; strength: how strongly coloured it must be (lower for faint arrows)
+        d = dict(var="arrow", color="yellow", strength=85, region_mode="region", monitor=1, region=[0, 0, 0, 0],
                  region_window="")
     elif step_type == T.FOCUS_WINDOW:
         d = dict(window="", wait=150)     # wait: ms to let the window come to the front
@@ -384,7 +390,7 @@ def mask_name_for(template: str) -> str:
 # --------------------------------------------------------------------------- #
 #  Moving a macro to another monitor / screen position
 # --------------------------------------------------------------------------- #
-REGION_TYPES = IMAGE_TYPES | TEXT_TYPES | {T.READ_TEXT, T.WAIT_STILL}
+REGION_TYPES = IMAGE_TYPES | TEXT_TYPES | {T.READ_TEXT, T.READ_ARROW, T.WAIT_STILL}
 
 
 def shift_steps(steps: list[Step], src: tuple, dst: tuple, scale: tuple = (1.0, 1.0),
@@ -720,6 +726,11 @@ def analyze(steps: list[Step]) -> Structure:
             errors.setdefault(i, "No text to look for")
         if s.type in FIND_TYPES and p.get("verify") in ("image_gone", "image_appears") and not p.get("verify_image"):
             errors.setdefault(i, "Check-the-click needs an image to look for")
+        if s.type == T.READ_ARROW:
+            if not re.fullmatch(r"[A-Za-z_]\w*", str(p.get("var", "")).strip().lstrip("$")):
+                errors.setdefault(i, "Needs a variable name (letters, digits, _)")
+            elif p.get("region_mode") == "region" and not all(p.get("region", [0, 0, 0, 0])[2:]):
+                errors.setdefault(i, "No area to watch - double-click the step and draw around where the arrows appear")
         if s.type == T.READ_TEXT:
             if not re.fullmatch(r"[A-Za-z_]\w*", str(p.get("var", "")).strip().lstrip("$")):
                 errors.setdefault(i, "Needs a variable name (letters, digits, _)")

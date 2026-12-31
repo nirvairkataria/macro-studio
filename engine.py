@@ -776,7 +776,7 @@ class PlaybackEngine(QThread):
                 self._check()
             else:
                 slow = t in (T.WAIT, T.RANDOM_WAIT, T.FIND_IMAGE, T.FIND_TEXT, T.IF_IMAGE, T.IF_TEXT, T.TYPE,
-                             T.READ_TEXT, T.WAIT_STILL, T.CALL)
+                             T.READ_TEXT, T.READ_ARROW, T.WAIT_STILL, T.CALL)
                 self._emit_line(pc, force=slow)
             counter += 1
             if counter % 2000 == 0:
@@ -1156,6 +1156,19 @@ class PlaybackEngine(QThread):
                 self.log.emit("warn", f"L{i + 1} still moving after {took:.0f} ms - carrying on ($found = 0)")
         elif t == T.READ_TEXT:
             self._read_value(i, s)
+        elif t == T.READ_ARROW:
+            var = str(p.get("var", "")).strip().lstrip("$") or "arrow"
+            res = vision.read_arrow(p, screenshot=self._screenshot(p))
+            self.vars[var] = res.direction
+            self.vars["found"] = 1 if res.found else 0
+            if res.box:
+                bx, by, bw, bh = res.box
+                self.vars["match_x"], self.vars["match_y"] = bx + bw // 2, by + bh // 2
+            seen = self.__dict__.setdefault("_arrow_seen", {})
+            if seen.get(i) != res.direction:       # read in tight loops: log only when the answer changes
+                seen[i] = res.direction
+                self.log.emit("match" if res.found else "info", f"L{i + 1} ${var}: {res.summary()}")
+            self._emit_vars()
         elif t == T.FOCUS_WINDOW:
             import windows
             name = str(p.get("window", "")).strip()

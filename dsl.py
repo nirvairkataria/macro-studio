@@ -274,6 +274,11 @@ def step_to_line(s: Step) -> str:
             o.append(f"Tries: {int(p.get('tries', 3) or 1)}")
         what = "NUMBER" if p.get("numbers", True) else "TEXT"
         return f"READ {what} ${str(p.get('var', '')).lstrip('$')} [{', '.join(o)}]"
+    if t == T.READ_ARROW:
+        o = [f"Color: {str(p.get('color', 'yellow')).capitalize()}", f"Region: {region_text(p)}"]
+        if int(p.get("strength", 85)) != 85:
+            o.append(f"Strength: {int(p.get('strength', 85))}")
+        return f"READ ARROW ${str(p.get('var', '')).lstrip('$')} [{', '.join(o)}]"
     if t == T.FOCUS_WINDOW:
         w = int(p.get("wait", 150) or 0)
         return f"FOCUS WINDOW {q(p.get('window', ''))}" + (f" [Wait: {w}]" if w != 150 else "")
@@ -443,6 +448,9 @@ def describe(s: Step) -> tuple[str, str]:
         tries = int(p.get("tries", 3) or 1)
         return what, (f"${str(p.get('var', '')).lstrip('$')}  ←  {region_text(p)}"
                       + (f"  · up to {tries} tries" if tries > 1 else ""))
+    if t == T.READ_ARROW:
+        return "Read arrow", (f"${str(p.get('var', '')).lstrip('$')}  ←  which way the "
+                              f"{p.get('color', 'yellow')} arrow points in {region_text(p)}")
     if t == T.FOCUS_WINDOW:
         w = int(p.get("wait", 150) or 0)
         return "Focus window", f"{q(p.get('window', ''))}" + (f"  then wait {fmt_ms(w)}" if w else "")
@@ -1019,6 +1027,25 @@ def parse_line(body: str) -> Step:
         return Step.new(T.STOP)
     if kw == "LOG":
         return Step.new(T.LOG, message=_string(main))
+    if kw == "READ" and len(mwords) > 1 and mwords[1].upper() == "ARROW":
+        m = re.match(r"^READ\s+ARROW\s+\$?([A-Za-z_]\w*)\s*$", main, re.I)
+        if not m:
+            raise DslError("Syntax: READ ARROW $dir [Color: Yellow, Region: (x,y,w,h)]")
+        st = Step.new(T.READ_ARROW, var=m.group(1))
+        for k, v in opts.items():
+            if k == "region":
+                _region(v, st.params)
+            elif k in ("color", "colour"):
+                c = _string(v).strip().lower() if v.strip().startswith('"') else v.strip().lower()
+                from vision import ARROW_COLORS
+                if c not in ARROW_COLORS:
+                    raise DslError(f"Color must be one of: {', '.join(x.capitalize() for x in ARROW_COLORS)}")
+                st.params["color"] = c
+            elif k == "strength":
+                st.params["strength"] = max(1, min(255, _int(v)))
+            else:
+                raise DslError(f"Unknown option '{k}'")
+        return st
     if kw == "READ":
         m = re.match(r"^READ\s+(NUMBER|NUM|TEXT)\s+\$?([A-Za-z_]\w*)\s*$", main, re.I)
         if not m:
@@ -1117,6 +1144,8 @@ TEXT (OCR)   FIND TEXT "LOGAN" [Then: Click Left, Timeout: 30s, OnFail: Goto ret
 READ (OCR)   READ NUMBER $hp [Region: (1500,900,120,40)]    reads the digits in that area into $hp
              READ TEXT $name [Region: (...), Tries: 3]     $found = 1 if it could read it, else 0 ($hp unchanged)
              then e.g.  IF $found == 1  /  IF $hp < 2500  ...  (a number is only stored when the readings agree)
+             READ ARROW $dir [Color: Yellow, Region: (...)]   which way the arrow there points: left / right /
+                     up / down, or "" ($found = 0). Any size or brightness; other colours are ignored
 WINDOWS      FOCUS WINDOW "Storm" [Wait: 150]    bring a named window to the front (chosen when you press Play)
              Region: Window "Storm"              image / text searches only look inside that window
 MISC         LOG "count is {$count}"   STOP   # comment   // disabled line   step ; trailing note
