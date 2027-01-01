@@ -169,22 +169,32 @@ def interpolate(text: str, variables: dict) -> str:
 # --------------------------------------------------------------------------- #
 class InputBackend:
     """Mouse via pynput (SetCursorPos on Windows -> multi-monitor safe),
-    buttons + keys via pydirectinput (hardware scan codes) when available."""
+    buttons + keys via pydirectinput (hardware scan codes) when available.
 
-    def __init__(self, key_backend="directinput"):
+    game_clicks: games often ignore a click that arrives right after the cursor was merely *placed* (SetCursorPos
+    sends them no mouse-move input, so they don't know the pointer is over the button yet), or one whose button
+    is released within the same frame. So the cursor is moved with a real mouse-move input (SendInput), nudged by
+    a pixel just before each click, and the button is held for hold_ms."""
+
+    def __init__(self, key_backend="directinput", hold_ms=60, game_clicks=True):
         from pynput import keyboard, mouse
         self._mouse = mouse.Controller()
         self._kb = keyboard.Controller()
         self._Button = mouse.Button
+        self.hold_ms = max(0, int(hold_ms))
+        self.game_clicks = bool(game_clicks)
         self.di = None
-        if sys.platform == "win32" and key_backend == "directinput":
+        self._si = None                       # pydirectinput for real mouse-move input (Windows)
+        if sys.platform == "win32":
             try:
                 import pydirectinput
                 pydirectinput.PAUSE = 0
                 pydirectinput.FAILSAFE = False
-                self.di = pydirectinput
+                self._si = pydirectinput
+                if key_backend == "directinput":
+                    self.di = pydirectinput
             except Exception:
-                self.di = None
+                self.di = self._si = None
         self.held_keys: set[str] = set()
         self.held_buttons: set[str] = set()
 
@@ -203,15 +213,40 @@ class InputBackend:
                 t = t * t * (3 - 2 * t)  # smoothstep
                 px, py = int(sx + (x - sx) * t), int(sy + (y - sy) * t)
                 OWN.moved(px, py)
-                self._mouse.position = (px, py)
+                self._set_pos(px, py)
                 if sleeper:
                     if not sleeper(duration_ms / steps):
                         return
                 else:
                     time.sleep(duration_ms / steps / 1000)
         OWN.moved(x, y)
-        self._mouse.position = (x, y)
+        self._set_pos(x, y)
         OWN.moved(x, y)
+
+    def _set_pos(self, x, y):
+        """Put the cursor at (x, y). With game_clicks on Windows: as a real mouse-move input, which games notice,
+        checked and corrected with SetCursorPos if Windows' coordinate rounding put it more than a pixel off."""
+        if self.game_clicks and self._si is not None:
+            try:
+                self._si.moveTo(int(x), int(y), _pause=False)
+                for _ in range(8):
+                    px, py = self.position()
+                    if abs(px - x) <= 1 and abs(py - y) <= 1:
+                        return
+                    time.sleep(0.002)
+            except Exception:  # noqa: BLE001 - fall back to placing the cursor
+                pass
+        self._mouse.position = (int(x), int(y))
+
+    def _nudge(self):
+        """A 1-pixel move and back right before a click, so the game sees the pointer arrive on the spot."""
+        x, y = self.position()
+        OWN.moved(x + 1, y)
+        self._set_pos(x + 1, y)
+        time.sleep(0.012)
+        OWN.moved(x, y)
+        self._set_pos(x, y)
+        time.sleep(0.025)
 
     def button_down(self, btn):
         OWN.button(+1 if btn not in self.held_buttons else 0)
@@ -232,9 +267,12 @@ class InputBackend:
         self.held_buttons.discard(btn)
 
     def click(self, btn, count=1):
+        if self.game_clicks:
+            self._nudge()
+        hold = (self.hold_ms if self.game_clicks else 20) / 1000.0
         for i in range(count):
             self.button_down(btn)
-            time.sleep(0.02)
+            time.sleep(min(hold, 0.08) if count > 1 else hold)   # a double click must stay quick
             self.button_up(btn)
             if i + 1 < count:
                 time.sleep(0.05)
@@ -678,7 +716,9 @@ class PlaybackEngine(QThread):
         watcher = None
         try:
             if self.backend is None:
-                self.backend = InputBackend(self.settings.get("key_backend", "directinput"))
+                self.backend = InputBackend(self.settings.get("key_backend", "directinput"),
+                                            hold_ms=int(self.settings.get("click_hold_ms", 60) or 0),
+                                            game_clicks=bool(self.settings.get("game_clicks", True)))
             if self.test_index is not None:
                 self._test_step(self.test_index)
                 reason = "Test finished"

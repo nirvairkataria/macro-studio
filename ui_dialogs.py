@@ -2884,6 +2884,17 @@ class SettingsDialog(QDialog):
         self.backend.addItem("Virtual keys (pynput) – normal apps", "pynput")
         self.backend.setCurrentIndex(max(0, self.backend.findData(d.get("key_backend", "directinput"))))
         self.click_delay = spin(0, 1000, d.get("click_delay_ms", 15), " ms")
+        self.game_clicks = QCheckBox("Game-friendly clicks (real mouse movement + a 1-pixel nudge before each click)")
+        self.game_clicks.setChecked(bool(d.get("game_clicks", True)))
+        self.game_clicks.setToolTip("Many games ignore a click right after the pointer jumps onto a button, or a click "
+                                    "that is shorter than one frame. With this on, the pointer is moved like a real "
+                                    "mouse, wiggled by a pixel just before the click, and the button is held for the "
+                                    "hold time below.")
+        self.click_hold = spin(10, 500, d.get("click_hold_ms", 60), " ms")
+        self.click_hold.setToolTip("How long each click holds the mouse button down (a real click is about 80-120 ms)."
+                                   " Raise it if a game still misses clicks.")
+        self.game_clicks.toggled.connect(self.click_hold.setEnabled)
+        self.click_hold.setEnabled(self.game_clicks.isChecked())
         self.scan_iv = spin(10, 5000, d.get("search_interval_ms", 100), " ms")
         self.fast = QCheckBox("Fast coarse-to-fine image search")
         self.fast.setChecked(bool(d.get("fast_search", True)))
@@ -2923,6 +2934,8 @@ class SettingsDialog(QDialog):
                           "Not used while paused or stepping."), 4, 0, 1, 3)
         pf.addRow("Keyboard / mouse backend", self.backend)
         pf.addRow("Delay between move and click", self.click_delay)
+        pf.addRow("", self.game_clicks)
+        pf.addRow("Click hold time", self.click_hold)
         pf.addRow("Re-scan interval (Search with wait)", self.scan_iv)
         pf.addRow("", self.fast)
         pf.addRow("", self.highlight)
@@ -3054,6 +3067,7 @@ class SettingsDialog(QDialog):
         d = self.settings.data
         d["hotkeys"] = {a: e.text().strip().lower() for a, e in self.hk_edits.items()}
         d.update(key_backend=self.backend.currentData(), click_delay_ms=self.click_delay.value(),
+                 game_clicks=self.game_clicks.isChecked(), click_hold_ms=self.click_hold.value(),
                  search_interval_ms=self.scan_iv.value(), fast_search=self.fast.isChecked(),
                  highlight_matches=self.highlight.isChecked(), minimize_on_play=self.min_play.isChecked(),
                  park_mouse=self.park.isChecked(), check_updates=self.upd.isChecked(),

@@ -146,6 +146,13 @@ Your original image or text is never replaced: playback tries it first, and the 
 isn't found (`Also: ("card_look2.png")` / `Also: ("L0GAN")` in Code View). The image editor's *Clear extra
 looks* button removes them. *Undo* reverts a training.
 
+### Clicks a game doesn't notice
+
+Some games ignore a click right after the pointer jumps onto a button, or a click shorter than one frame. With
+**Settings ▸ Playback ▸ Game-friendly clicks** (on by default) the pointer is moved with real mouse input, nudged by
+one pixel just before each click, and the button is held for the **Click hold time** (60 ms). If a game still
+misses clicks, raise the hold time to 100–150 ms or the *Delay between move and click*.
+
 ### Stop when I touch the mouse or keyboard
 
 **Playback ▸ Stop playback when I…** (or **Settings ▸ Playback**): stop the macro as soon as *you* move the

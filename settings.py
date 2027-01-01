@@ -37,6 +37,8 @@ DEFAULTS = {
     "fast_search": True,            # coarse-to-fine template matching
     "search_interval_ms": 100,      # delay between scans for FIND IMAGE with timeout
     "click_delay_ms": 15,           # pause between move and click (games often need it)
+    "game_clicks": True,            # real mouse-move input + a 1 px nudge before each click (games notice it)
+    "click_hold_ms": 60,            # how long a click holds the button (games can miss a very short one)
     "ocr_engine": "auto",           # auto | tesseract | easyocr
     "tesseract_cmd": "",
     "highlight_matches": True,      # flash a box around matches during playback
