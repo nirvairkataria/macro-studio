@@ -21,7 +21,7 @@ import time
 import cv2
 import numpy as np
 from PySide6.QtCore import QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QCursor, QFont, QGuiApplication, QImage, QPainter, QPainterPath, QPen,
+from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QImage, QPainter, QPainterPath, QPen,
                            QPixmap, QPolygonF)
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -656,9 +656,10 @@ class HighlightOverlay(QWidget):
         self.pad = 14
         self.inside = inside      # glow + label just inside the rect (a region can fill a whole screen)
         self._mapper = ScreenMapper()
-        self._place(rect_phys)
+        self._zone = None                 # where our label is, so searches never read it (vision.set_own_zone)
         self._t0 = time.perf_counter()
         self._dur = duration_ms
+        self._place(rect_phys)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._timer.start(30)
@@ -675,6 +676,35 @@ class HighlightOverlay(QWidget):
         self.setGeometry(QRect(int(tl.x()) - self.pad, int(tl.y()) - self.pad,
                                int(self.box.width()) + 2 * self.pad + 260,
                                int(self.box.height()) + 2 * self.pad + label_h))
+        self._register_label(rect_phys, (br.x() - tl.x()), gap)
+
+    def _register_label(self, rect_phys, logical_w, gap):
+        """Tell vision where the label is drawn (physical pixels), so text searches skip it."""
+        if not self.text:
+            if self._zone is not None:
+                vision.remove_own_zone(self._zone)
+                self._zone = None
+            return
+        x, y, w, h = rect_phys
+        s = w / logical_w if logical_w > 1 else 1.0          # physical pixels per logical pixel (DPI scale)
+        f = QFont("Segoe UI", 9)
+        f.setBold(True)
+        fm = QFontMetrics(f)
+        lw, lh = (fm.horizontalAdvance(self.text) + 14) * s, (fm.height() + 6) * s
+        m = 6 * s                                             # margin for the glow / anti-aliasing
+        if self.inside:
+            lx, ly = x + (8 - gap) * s, y + (8 - gap) * s
+        else:
+            lx, ly = x - gap * s, y + h + (gap + 6) * s
+        secs = None if self._dur <= 0 else self._dur / 1000.0 + 0.3
+        self._zone_rect = (lx - m, ly - m, lw + 2 * m, lh + 2 * m)
+        self._zone = vision.set_own_zone(self._zone, self._zone_rect, secs)
+
+    def closeEvent(self, e):
+        if self._zone is not None:
+            vision.remove_own_zone(self._zone)
+            self._zone = None
+        super().closeEvent(e)
 
     def retarget(self, rect_phys, text=None, color=None):
         """Move a persistent (duration 0) highlight to a new spot, e.g. during Auto-Find."""
@@ -689,6 +719,8 @@ class HighlightOverlay(QWidget):
         """Turn a persistent highlight into one that fades out after `after_ms`."""
         self._t0 = time.perf_counter()
         self._dur = after_ms
+        if self._zone is not None:                       # the label stays on screen until it has faded
+            self._zone = vision.set_own_zone(self._zone, self._zone_rect, after_ms / 1000.0 + 0.3)
 
     def _tick(self):
         if self._dur > 0 and (time.perf_counter() - self._t0) * 1000 > self._dur:

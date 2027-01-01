@@ -146,6 +146,12 @@ Your original image or text is never replaced: playback tries it first, and the 
 isn't found (`Also: ("card_look2.png")` / `Also: ("L0GAN")` in Code View). The image editor's *Clear extra
 looks* button removes them. *Undo* reverts a training.
 
+### The green match highlight is never read as screen text
+
+The box and label shown around a match (*Flash a box around images found*) are kept out of Macro Studio's own
+screenshots where Windows allows it, and text searches and READ always ignore the label's spot – so a search
+right after a match can't find and click the label ("Pass") instead of the real button.
+
 ### Watch and control it from your phone
 
 **Playback ▸ Remote control (phone)…** → tick *Let my phone control Macro Studio* and scan the QR code with your

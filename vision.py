@@ -1232,7 +1232,8 @@ def read_text_value(img, engine: str = "auto", tesseract_cmd: str = "") -> ReadR
 
 def read_value(p: dict, engine: str = "auto", tesseract_cmd: str = "", screenshot=None) -> ReadResult:
     """READ NUMBER / READ TEXT: OCR the step's region."""
-    img = screenshot if screenshot is not None else grab(resolve_region(p))
+    r = resolve_region(p)
+    img = _mask_own(screenshot if screenshot is not None else grab(r), r[0], r[1])
     if img.size == 0:
         raise VisionError("The area to read is empty")
     if p.get("numbers", True):
@@ -1335,6 +1336,72 @@ def match_text(words: list, wanted: str, case=False, whole_word=True, similarity
     return out, near
 
 
+# --------------------------------------------------------------------------- #
+#  Our own on-screen labels (match highlights) must never be read as screen text
+# --------------------------------------------------------------------------- #
+# A highlight's label says what was found ("Pass"). Windows is asked to keep our overlays out of screenshots, but
+# that doesn't work on every PC, and a search right after a match could then read - and click - the label. So
+# every highlight registers where its label is; text searches skip words there and READ blanks that spot.
+_own_lock = threading.Lock()
+_own_zones: dict = {}              # id -> (x, y, w, h, until)  physical px; until = perf_counter time or None
+_own_next = [0]
+
+
+def set_own_zone(zid, rect, seconds=None) -> int:
+    """Register / move the label area of one of our overlays (zid None = new). seconds None = until removed."""
+    with _own_lock:
+        if zid is None:
+            _own_next[0] += 1
+            zid = _own_next[0]
+        x, y, w, h = (int(v) for v in rect)
+        _own_zones[zid] = (x, y, w, h, None if seconds is None else time.perf_counter() + float(seconds))
+        return zid
+
+
+def remove_own_zone(zid):
+    with _own_lock:
+        _own_zones.pop(zid, None)
+
+
+def own_zones() -> list[tuple]:
+    now = time.perf_counter()
+    with _own_lock:
+        for k in [k for k, z in _own_zones.items() if z[4] is not None and z[4] < now]:
+            del _own_zones[k]
+        return [z[:4] for z in _own_zones.values()]
+
+
+def _drop_own(words, rx, ry):
+    """Words whose centre is on one of our own labels (screen coords = word + region origin) are left out."""
+    zones = own_zones()
+    if not zones:
+        return words
+    out = []
+    for w in words:
+        cx, cy = rx + w.x + w.w / 2, ry + w.y + w.h / 2
+        if not any(zx <= cx <= zx + zw and zy <= cy <= zy + zh for zx, zy, zw, zh in zones):
+            out.append(w)
+    return out
+
+
+def _mask_own(img, rx, ry):
+    """Blank our own labels out of a screenshot of the area at (rx, ry)."""
+    zones = own_zones()
+    if not zones or img is None or img.size == 0:
+        return img
+    h, w = img.shape[:2]
+    out = None
+    for zx, zy, zw, zh in zones:
+        x0, y0 = max(0, zx - rx), max(0, zy - ry)
+        x1, y1 = min(w, zx - rx + zw), min(h, zy - ry + zh)
+        if x1 > x0 and y1 > y0:
+            if out is None:
+                out = img.copy()
+                fill = np.median(img.reshape(-1, img.shape[2] if img.ndim == 3 else 1), axis=0).astype(img.dtype)
+            out[y0:y1, x0:x1] = fill
+    return img if out is None else out
+
+
 def find_text(p: dict, engine: str = "auto", tesseract_cmd: str = "", screenshot=None,
               stop_event=None) -> MatchResult:
     """Locate text on screen (FIND TEXT / IF TEXT). Returns a MatchResult whose box is the text, so
@@ -1354,7 +1421,7 @@ def find_text(p: dict, engine: str = "auto", tesseract_cmd: str = "", screenshot
     for variant in _ocr_variants(img):
         if stop_event is not None and stop_event.is_set():
             break
-        words = ocr_words(img, engine, tesseract_cmd, variant)
+        words = _drop_own(ocr_words(img, engine, tesseract_cmd, variant), rx, ry)
         if not read_text:
             read_text = [w.text for w in words]
         min_conf = float(p.get("min_conf", 0) or 0) / 100.0
