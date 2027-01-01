@@ -3127,3 +3127,117 @@ class CountdownDialog(QDialog):
             self.accept()
         else:
             self._show()
+
+
+class RemoteDialog(QDialog):
+    """Playback > Remote control (phone): turn the phone page on, show its link and a QR code to scan."""
+    def __init__(self, main, parent=None):
+        super().__init__(parent)
+        self.main = main
+        self.setWindowTitle("Remote control (phone)")
+        self.setMinimumWidth(560)
+        v = QVBoxLayout(self)
+        v.addWidget(hint("Watch the macro (running line, log, variables) and Play / Pause / Stop / play from a "
+                         "line from your phone's web browser - nothing to install. The phone must be on the same "
+                         "Wi-Fi / network as this PC."))
+        row = QHBoxLayout()
+        self.on = QCheckBox("Let my phone control Macro Studio")
+        self.on.setChecked(bool(main.settings.get("remote_enabled")) and main.remote.running)
+        row.addWidget(self.on, 1)
+        row.addWidget(QLabel("Port"))
+        self.port = spin(1024, 65535, int(main.settings.get("remote_port", 8765) or 8765))
+        self.port.setMinimumWidth(90)
+        row.addWidget(self.port)
+        v.addLayout(row)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        v.addWidget(self.status)
+        box = QHBoxLayout()
+        self.qr = QLabel()
+        self.qr.setAlignment(Qt.AlignCenter)
+        self.qr.setFixedSize(210, 210)
+        self.qr.setStyleSheet("background:#ffffff; border-radius:6px;")
+        box.addWidget(self.qr)
+        right = QVBoxLayout()
+        self.link = QLabel()
+        self.link.setWordWrap(True)
+        self.link.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        right.addWidget(self.link)
+        btns = QHBoxLayout()
+        self.copy = QPushButton("Copy link")
+        self.copy.clicked.connect(self._copy)
+        self.newkey = QPushButton("New key")
+        self.newkey.setToolTip("Makes a new secret for the link. Links you opened before stop working.")
+        self.newkey.clicked.connect(self._new_key)
+        btns.addWidget(self.copy)
+        btns.addWidget(self.newkey)
+        btns.addStretch(1)
+        right.addLayout(btns)
+        right.addStretch(1)
+        box.addLayout(right, 1)
+        self.panel = QWidget()
+        self.panel.setLayout(box)
+        v.addWidget(self.panel)
+        v.addWidget(hint("On the phone: scan the code (or open the link), then use the browser's "
+                         "\"Add to Home screen\" so it opens like an app.\n"
+                         "The first time, Windows may ask whether Python can use the network - allow it on "
+                         "Private networks.\n"
+                         "The link contains a secret key: anyone with it on your network can control the macro. "
+                         "Press New key to lock out old links.\n"
+                         "Away from home? Install Tailscale (free) on the PC and the phone, then open the link "
+                         "with the PC's Tailscale address instead."))
+        close = QDialogButtonBox(QDialogButtonBox.Close)
+        close.rejected.connect(self.reject)
+        v.addWidget(close)
+        self.on.toggled.connect(self._apply)
+        self.port.editingFinished.connect(lambda: self._apply(self.on.isChecked()) if self.on.isChecked() else None)
+        self._refresh()
+
+    def _apply(self, on):
+        self.main.set_remote(bool(on), self.port.value())
+        if on and not self.main.remote.running:
+            self.on.blockSignals(True)
+            self.on.setChecked(False)
+            self.on.blockSignals(False)
+        self._refresh()
+
+    def _new_key(self):
+        self.main.remote_new_key()
+        self._refresh()
+
+    def _copy(self):
+        urls = self.main.remote.urls() if self.main.remote.running else []
+        if urls:
+            QApplication.clipboard().setText(urls[0])
+            self.copy.setText("Copied ✓")
+            QTimer.singleShot(1500, lambda: self.copy.setText("Copy link"))
+
+    def _refresh(self):
+        r = self.main.remote
+        running = r.running
+        self.panel.setVisible(running)
+        if not running:
+            err = r.error if self.on.isChecked() or r.error else ""
+            self.status.setText(f'<span style="color:#ff5c5c">Couldn\'t start: {err}</span>' if err else
+                                "Off. Tick the box to start the phone page.")
+            self.adjustSize()
+            return
+        urls = r.urls()
+        self.status.setText(f'<span style="color:#3ddc84">● On</span> - listening on port {r.port}')
+        extra = "".join(f"<br><span style='color:#8a93a3'>or {u}</span>" for u in urls[1:])
+        self.link.setText(f"<b>{urls[0]}</b>{extra}")
+        self.qr.setPixmap(self._qr_pixmap(urls[0]))
+        self.adjustSize()
+
+    @staticmethod
+    def _qr_pixmap(text) -> QPixmap:
+        pm = QPixmap()
+        try:
+            import io
+            import segno
+            buf = io.BytesIO()
+            segno.make(text, error="m").save(buf, kind="png", scale=6, border=2)
+            pm.loadFromData(buf.getvalue(), "PNG")
+            return pm.scaled(200, 200, Qt.KeepAspectRatio, Qt.FastTransformation)
+        except Exception:  # noqa: BLE001 - no QR library: the link is shown next to it anyway
+            return pm

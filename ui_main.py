@@ -35,7 +35,8 @@ from snipper import ScreenMapper, exclude_from_capture, flash_match
 from theme import ACCENT, BORDER, GREEN, MUTED, RED, YELLOW, step_icon, tool_icon
 import snapshots
 from ui_train import TrainingBadge
-from ui_dialogs import AutoFindDialog, CountdownDialog, SettingsDialog, StepDialog, WindowsDialog
+from ui_dialogs import AutoFindDialog, CountdownDialog, RemoteDialog, SettingsDialog, StepDialog, WindowsDialog
+from remote import DEFAULT_PORT, RemoteHub, new_key
 
 MIME = "application/x-macrostudio-rows"
 CLIP_MIME = "application/x-macrostudio-steps"
@@ -929,6 +930,15 @@ class MainWindow(QMainWindow):
         self._build_dock()
         self._build_status()
 
+        # phone remote control (Playback > Remote control): state is pushed to it, commands come back here
+        self.remote = RemoteHub(self)
+        self.remote.command.connect(self._remote_cmd)
+        self._remote_pending = 0
+        self._remote_sent = None
+        self._remote_timer = QTimer(self)
+        self._remote_timer.timeout.connect(self._remote_sync)
+        self._remote_timer.start(1000)
+
         self.hotkeys = HotkeyManager(self.settings["hotkeys"], self)
         self.hotkeys.triggered.connect(self._on_hotkey)
         self.hotkeys.start()
@@ -938,6 +948,8 @@ class MainWindow(QMainWindow):
         self._update_title()
         self._update_state_ui()
         self.log_message("info", f"{APP_NAME} {APP_VERSION} ready. Hotkeys: " + self._hotkey_summary())
+        if self.settings.get("remote_enabled"):
+            self.set_remote(True)
         self._update_info = None
         self._update_worker = None
         if self.settings.get("check_updates", True) and \
@@ -1126,6 +1138,8 @@ class MainWindow(QMainWindow):
         pm.addMenu(self.rec_menu)
         pm.addSeparator()
         pm.addAction(self._act("Choose windows…", self.choose_windows))
+        pm.addAction(self._act("Remote control (phone)…", self.open_remote,
+                               tip="Watch and control the macro from your phone's browser"))
         hm = mb.addMenu("&Help")
         hm.addAction(self._act("Code View syntax…", self.show_syntax))
         hm.addAction(self._act("Load example macro", self.load_example))
@@ -1454,6 +1468,9 @@ class MainWindow(QMainWindow):
                             f'<span style="color:{colors.get(level, "#ccc")}">{html.escape(msg)}</span>')
         if level == "match":
             self.match_label.setText("Last match: " + msg)
+        r = getattr(self, "remote", None)
+        if r is not None:
+            r.add_log(level, msg)
 
     def _update_title(self):
         name = self.macro.name if self.macro.path else "Untitled"
@@ -2061,6 +2078,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ playback
     def _set_state(self, state):
         self.state = state
+        r = getattr(self, "remote", None)
+        if r is not None:
+            r.set_state(state)
         self._update_state_ui()
 
     def _update_state_ui(self):
@@ -2090,12 +2110,16 @@ class MainWindow(QMainWindow):
         self.model.editable = not busy
         self.code.setReadOnly(busy)
 
-    def _start_engine(self, start=0, step_mode=False, test_index=None):
+    def _start_engine(self, start=0, step_mode=False, test_index=None, remote=False):
+        """remote: started from the phone - problems go to the log (seen there) instead of a dialog on the PC."""
         if self._is_code_tab():
             self.code_timer.stop()
             self._parse_code()
             if self._code_has_errors:
-                QMessageBox.warning(self, "Cannot play", "Fix the syntax errors in the code view first.")
+                if remote:
+                    self.log_message("error", "📱 Can't play: the code view has syntax errors - fix them on the PC")
+                else:
+                    QMessageBox.warning(self, "Cannot play", "Fix the syntax errors in the code view first.")
                 return
         if not self.macro.steps:
             return
@@ -2103,7 +2127,10 @@ class MainWindow(QMainWindow):
         if test_index is None and not struct.ok:
             i, msg = sorted(struct.errors.items())[0]
             self.table.select_rows([i])
-            QMessageBox.warning(self, "Macro has problems", f"Line {i + 1}: {msg}\n\nFix it before playing.")
+            if remote:
+                self.log_message("error", f"📱 Can't play - line {i + 1}: {msg}")
+            else:
+                QMessageBox.warning(self, "Macro has problems", f"Line {i + 1}: {msg}\n\nFix it before playing.")
             return
         self.snap_session = None
         if test_index is None and self.settings.get("failure_snapshots", True):
@@ -2225,6 +2252,7 @@ class MainWindow(QMainWindow):
 
     def _on_line(self, i):
         self.model.set_current(i)
+        self.remote.set_line(i)
         if i >= 0:
             self.table.scrollTo(self.model.index(i, 1), QAbstractItemView.EnsureVisible)
             self.st_line.setText(f"Line {i + 1}: {describe(self.macro.steps[i])[0]}"
@@ -2237,6 +2265,7 @@ class MainWindow(QMainWindow):
             self.code._extra()
 
     def _on_vars(self, d: dict):
+        self.remote.set_vars(d)
         self.vars.setRowCount(len(d))
         for r, (k, v) in enumerate(sorted(d.items())):
             self.vars.setItem(r, 0, QTableWidgetItem(f"${k}"))
@@ -2318,6 +2347,94 @@ class MainWindow(QMainWindow):
         g.disarm()
         self.engine.stop()
 
+    # ------------------------------------------------------------ phone remote control
+    def set_remote(self, on: bool, port: int | None = None) -> bool:
+        st = self.settings
+        if port is not None:
+            st["remote_port"] = int(port)
+        st["remote_enabled"] = bool(on)
+        if not st.get("remote_key"):
+            st["remote_key"] = new_key()
+        st.save()
+        if not on:
+            if self.remote.running:
+                self.remote.stop()
+                self.log_message("info", "📱 Remote control off")
+            return True
+        ok = self.remote.start(int(st.get("remote_port", DEFAULT_PORT) or DEFAULT_PORT), st["remote_key"])
+        if ok:
+            self._remote_sent = None
+            self.remote.set_state(self.state)
+            self._remote_sync()
+            self.log_message("info", f"📱 Remote control on - open Playback ▸ Remote control for the link "
+                                     f"(port {self.remote.port})")
+        else:
+            self.log_message("warn", f"📱 Remote control couldn't start: {self.remote.error}")
+        return ok
+
+    def remote_new_key(self):
+        self.settings["remote_key"] = new_key()
+        self.settings.save()
+        if self.remote.running:
+            self.set_remote(True)
+
+    def open_remote(self):
+        RemoteDialog(self, self).exec()
+
+    def _remote_sync(self):
+        """Keep the phone's copy of the macro up to date (only sent when it changed)."""
+        if not self.remote.running:
+            return
+        name = self.macro.name if self.macro.path else "Untitled"
+        text = to_script(self.macro.steps)
+        if (name, text) != self._remote_sent:
+            self._remote_sent = (name, text)
+            self.remote.set_macro(name, text.splitlines())
+
+    def _remote_cmd(self, cmd: str, line: int):
+        """A command from the phone (delivered on the UI thread)."""
+        if self.state in ("recording", "training"):
+            self.log_message("warn", f"📱 Ignored '{cmd}' from the phone while {self.state}")
+            return
+        if cmd == "stop":
+            if self.state != "idle":
+                self.log_message("warn", "📱 Phone: stop")
+                self._remote_pending = 0
+                self.stop_all()
+        elif cmd == "pause":
+            if self.state == "playing" and self.engine:
+                self.log_message("info", "📱 Phone: pause")
+                self.engine.toggle_pause()
+        elif cmd == "play":
+            if self.state in ("paused", "stepping") and self.engine:
+                self.log_message("info", "📱 Phone: resume")
+                self.engine.resume()
+            elif self.state == "idle":
+                self._remote_play(1)
+        elif cmd == "play_from":
+            self._remote_sync()
+            if not 1 <= line <= len(self.macro.steps):
+                self.log_message("warn", f"📱 Phone: there is no line {line}")
+            elif self.state == "idle":
+                self._remote_play(line)
+            elif self.engine:
+                self.log_message("warn", f"📱 Phone: stop, then play from line {line}")
+                self._remote_pending = line
+                self.engine.stop()
+
+    def _remote_play(self, line: int):
+        if self.state != "idle":
+            return
+        import windows
+        from models import window_names
+        names = window_names(self.macro.steps)
+        if names and not all(windows.is_bound(n) for n in names):
+            self.log_message("error", "📱 Can't start from the phone: choose the game windows on the PC first "
+                                      "(Playback ▸ Choose windows…)")
+            return
+        self.log_message("info", "📱 Phone: play" + (f" from line {line}" if line > 1 else ""))
+        self._start_engine(start=max(0, line - 1), remote=True)
+
     def _on_finished(self, reason):
         self._stop_guard()
         level = "error" if reason.startswith("Error") else "warn" if reason == "Stopped" else "ok"
@@ -2338,6 +2455,10 @@ class MainWindow(QMainWindow):
                 self.log_message("warn", f"📷 {sess.total} search{'es' if sess.total != 1 else ''} missed on "
                                          f"{n_steps} step{'s' if n_steps != 1 else ''} – snapshots saved "
                                          "(Playback » Review failure snapshots)")
+        if self._remote_pending:            # the phone asked to stop and play from another line
+            line, self._remote_pending = self._remote_pending, 0
+            QTimer.singleShot(300, lambda n=line: self._remote_play(n))
+            return
         if full and self.after_action != "none" and (reason == "Finished" or self.after_on_stop):
             QTimer.singleShot(0, lambda a=self.after_action: self._after_playback(a))
         elif sess is not None and sess.total and self.settings.get("snapshot_review_prompt", True):
@@ -2666,6 +2787,7 @@ class MainWindow(QMainWindow):
             e.ignore()
             return
         self.hotkeys.stop()
+        self.remote.stop()
         self.settings.save()
         e.accept()
 

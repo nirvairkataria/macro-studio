@@ -39,6 +39,9 @@ DEFAULTS = {
     "click_delay_ms": 15,           # pause between move and click (games often need it)
     "game_clicks": True,            # real mouse-move input + a 1 px nudge before each click (games notice it)
     "click_hold_ms": 60,            # how long a click holds the button (games can miss a very short one)
+    "remote_enabled": False,        # serve the phone remote-control page (Playback > Remote control)
+    "remote_port": 8765,
+    "remote_key": "",               # secret in the phone link; made on first use
     "ocr_engine": "auto",           # auto | tesseract | easyocr
     "tesseract_cmd": "",
     "highlight_matches": True,      # flash a box around matches during playback

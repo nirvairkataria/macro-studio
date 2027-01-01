@@ -146,6 +146,20 @@ Your original image or text is never replaced: playback tries it first, and the 
 isn't found (`Also: ("card_look2.png")` / `Also: ("L0GAN")` in Code View). The image editor's *Clear extra
 looks* button removes them. *Undo* reverts a training.
 
+### Watch and control it from your phone
+
+**Playback ▸ Remote control (phone)…** → tick *Let my phone control Macro Studio* and scan the QR code with your
+phone (same Wi-Fi as the PC). The page shows the macro with the running line highlighted, the live log and the
+variables, with **Play / Pause / Stop** – tap a line for **Play from line N** (if the macro is running it is stopped
+first). Nothing to install: use the browser's *Add to Home screen* to open it like an app.
+
+* The link holds a secret key; only requests with it are answered. **New key** locks out old links.
+* The first time, Windows may ask whether Python may use the network – allow *Private networks*.
+* Problems that would show a dialog on the PC when playing (e.g. an area that was never drawn) are written to the
+  log instead, so you see them on the phone.
+* Away from home: install [Tailscale](https://tailscale.com) on the PC and the phone and open the link with the PC's
+  Tailscale address.
+
 ### Clicks a game doesn't notice
 
 Some games ignore a click right after the pointer jumps onto a button, or a click shorter than one frame. With
@@ -418,6 +432,7 @@ import it.
 | `recorder.py` | Global `pynput` recording and conversion into steps. |
 | `smartrec.py`, `ui_smartrec.py` | Smart Record: screenshots around every click, shape / text detection, the review window. |
 | `inputguard.py` | Stop playback when you move the mouse / click / press a key. |
+| `remote.py` | phone remote control: small web server + the phone page |
 | `snapshots.py`, `ui_snapshots.py` | Failure snapshots: saving misses in the background while playing, the review window. |
 | `trainer.py`, `ui_train.py` | Train this step: watching your clicks, working out better settings / area / extra looks, the review window. |
 | `snipper.py` | Multi-monitor capture overlay (shapes, region, eyedropper) and the match highlight. |
